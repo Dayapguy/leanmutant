@@ -180,6 +180,44 @@ helper lemmas. No LLM calls.
 
 Raw output: `bench/out/` (gitignored; the Goedel data is CC-BY-SA-4.0).
 
+### PutnamBench solutions (milestone 2, 2026-12-14)
+
+[humanfia-lab's PutnamBench solutions](https://huggingface.co/datasets/humanfia-lab/putnambench-solution-preview)
+(written by a GPT-5.5 agent): the 6 ungated files that build on Lean/Mathlib
+v4.34 (1962 A5, A6, B2, B3, B5 and 1963 A2), 16 theorems. Same VM type
+(`bench/putnam.sh`). The dataset has no license, so the script downloads
+the files and they are not redistributed here.
+
+- **Re-running the proof:** the control passes on 16 of 16 theorems. Putting
+  `:`, `:=` and `by` in column 0, as PutnamBench does, needed a fix in how
+  the end of a theorem is found.
+- **183 mutants:** 4 proved, 36 refuted (34 by `decide`, 2 by automation),
+  **143 undecided (78%)**. No random-testing counterexample: almost
+  everything here is about ℝ.
+- **Verdicts:** 16 OK, no findings. The 4 proved mutants are all in
+  `putnam_1962_a6`'s "exactly one of r ∈ S, −r ∈ S, r = 0" hypothesis, and
+  were checked by hand. Two changes (`r = 0` → `r ≠ 0`, `r = 0` → `r = 1`) make
+  that hypothesis unsatisfiable (at `r = 0`), so anything follows. The other
+  two change its last conjunct, `¬(−r ∈ S ∧ r = 0)`, which is redundant
+  (with `r = 0`, `−r = r`), so the original proof still works. Incomparable
+  changes to a hypothesis are listed but are not findings, so neither shows up
+  as one, which is right.
+- **Hypothesis map:** of 22 hypotheses, 20 are unknown and 2 can't be dropped
+  on their own. Not one could be shown needed: there is no small-value
+  counterexample over ℝ.
+- **Compared with leanaudit** (2 REVIEW on these files, from leanpaper's
+  run): an ℕ subtraction in `putnam_1962_a5_sum_range_choose_mul` and an
+  `open scoped` around `putnam_1962_b5_pair_scaled`. Both are hazards in how
+  the statement is written. leanmutant doesn't look for those, and it refutes
+  7 of the 9 mutants of the first one, so that statement looks tight.
+- **Cost:** 5.5 min of run time after about 20 min of setup (the slowest
+  file, B5, took 3 min).
+
+**Across both sets:** 48 theorems, the proof re-run works on 47, 1 real
+finding, 1 false positive, and 80% of the 467 mutants undecided. Undecided
+mutants are the bottleneck, especially for real-valued statements, where
+neither `decide` nor Plausible applies.
+
 ### Next steps
 
 - Compare atoms under the theorem's hypotheses when the comparison without
@@ -189,7 +227,7 @@ Raw output: `bench/out/` (gitignored; the Goedel data is CC-BY-SA-4.0).
   main gap.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
-- Milestone 2: PutnamBench (the 6 solution files that build on v4.34).
+- More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.
 
 ## Limits
 
