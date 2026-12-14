@@ -1,0 +1,485 @@
+/-
+LeanMutant: `#leanmut T` makes small changes to the statement of the proved
+theorem `T` and asks Lean about each changed statement (a "mutant"):
+
+1. Does the original proof still prove it? (The proof is re-read from the
+   source and run against the mutant.)
+2. If not, does cheap automation prove it?
+3. If not, is it false: a small-value counterexample checked by `decide`, or
+   a proof of its negation by automation?
+
+This file is not imported. `leanmutant.py` appends it to leanaudit's
+`LeanAudit.lean` (whose helpers it uses: `closesBy`, `witnessSearch`,
+`cheapImplies`, `withBudget`, `parallelMap`, …) and compiles the two as one
+module. `#leanmut T` is placed right after `T` in a copy of `T`'s file, so the
+proof is re-elaborated with the same `open`s, namespace and options.
+
+Each change is classified by its direction: a *stronger* mutant implies the
+original statement, a *weaker* one is implied by it, an *incomparable* one
+neither. Weaker mutants follow from the theorem itself, so they are counted
+and skipped.
+-/
+open Lean Meta Elab Command
+
+namespace LeanMutant
+open LeanAudit
+
+/-- A candidate mutant: operator, where it is, the change's own direction
+(`+1`: the new piece implies the old one, `-1`: the reverse, `0`: neither), the
+polarity of the position (`+1`, `-1`, or `0` when unknown), the new statement,
+and for a dropped hypothesis the index of the dropped top-level binder. -/
+structure Cand where
+  op : String
+  site : String
+  atomDir : Int
+  pol : Int
+  expr : Expr
+  dropIdx : Option Nat := none
+  /-- For a change inside an atom (a number in `n < 5`): closed goals `new → old` and
+  `old → new` over the data variables, decided later to find the change's direction. -/
+  goals? : Option (Expr × Expr) := none
+  deriving Inhabited
+
+def Cand.direction (c : Cand) : String :=
+  let d := c.atomDir * c.pol
+  if d > 0 then "stronger" else if d < 0 then "weaker" else "incomparable"
+
+def hypLabel (n : Name) (idx : Nat) : String :=
+  if n.hasMacroScopes || n.isAnonymous then s!"hyp #{idx + 1}" else s!"hyp {n}"
+
+/-- (old head, new head, class of the new head's instance, label, direction of the change) -/
+def relSwaps' : List (Name × Name × Name × String × Int) :=
+  [(``LE.le, ``LT.lt, ``LT, "≤→<", 1), (``LT.lt, ``LE.le, ``LE, "<→≤", -1),
+   (``GE.ge, ``GT.gt, ``LT, "≥→>", 1), (``GT.gt, ``GE.ge, ``LE, ">→≥", -1)]
+
+/-- Interval swaps (same arguments, different endpoint): neither direction in general. -/
+def intervalSwaps : List (Name × Name × String) :=
+  [(`Finset.Icc, `Finset.Ico, "Icc→Ico"), (`Finset.Ico, `Finset.Icc, "Ico→Icc"),
+   (`Finset.Ioc, `Finset.Ioo, "Ioc→Ioo"), (`Finset.Ioo, `Finset.Ioc, "Ioo→Ioc")]
+
+def isInhabited (t : Expr) : MetaM Bool := do
+  try
+    discard <| synthInstance (← mkAppM ``Nonempty #[t])
+    return true
+  catch _ => return false
+
+/-- Changes of the node `e` itself (not of its subterms): (operator, direction, new node). -/
+def nodeMuts (e : Expr) : MetaM (Array (String × Int × Expr)) := do
+  let mut out := #[]
+  let args := e.getAppArgs
+  let .const c us := e.getAppFn | return out
+  for (old, new, cls, label, d) in relSwaps' do
+    if c == old && args.size == 4 then
+      try
+        let inst ← synthInstance (mkApp (mkConst cls us) args[0]!)
+        out := out.push (label, d, mkAppN (mkConst new us) #[args[0]!, inst, args[2]!, args[3]!])
+      catch _ => pure ()
+  if c == ``And && args.size == 2 then out := out.push ("∧→∨", -1, mkAppN (mkConst ``Or) args)
+  if c == ``Or && args.size == 2 then out := out.push ("∨→∧", 1, mkAppN (mkConst ``And) args)
+  if c == ``Eq && args.size == 3 && !args[0]!.isSort then out := out.push ("=→≠", 0, mkNot e)
+  if c == ``Ne && args.size == 3 then out := out.push ("≠→=", 0, mkAppN (mkConst ``Eq us) args)
+  if c == ``OfNat.ofNat && args.size == 3 then
+    if let .lit (.natVal k) := args[1]! then
+      for (label, k') in [("n→n+1", k + 1), ("n→n-1", k - 1)] do
+        if label == "n→n-1" && k == 0 then continue
+        try
+          let n' := mkRawNatLit k'
+          let inst ← synthInstance (mkApp2 (mkConst ``OfNat us) args[0]! n')
+          out := out.push (label, 0, mkApp3 (mkConst ``OfNat.ofNat us) args[0]! n' inst)
+        catch _ => pure ()
+  if c == ``Exists && args.size == 2 then
+    if let .lam n t b bi := args[1]! then
+      -- `∀ x, P x` implies `∃ x, P x` when the type is inhabited
+      out := out.push ("∃→∀", if ← isInhabited t then 1 else 0, .forallE n t b bi)
+  if c == `Finset.range && args.size == 1 then
+    try out := out.push ("range n→range (n+1)", 0, mkApp (e.getAppFn) (← mkAdd args[0]! (mkNatLit 1)))
+    catch _ => pure ()
+  for (old, new, label) in intervalSwaps do
+    if c == old && args.size == 5 && (← getEnv).contains new then
+      out := out.push (label, 0, mkAppN (mkConst new us) args)
+  return out
+
+/-- `∀ data variables, new → old` and `∀ data variables, old → new`, or `none` when an
+atom mentions a hypothesis (then it can't be closed over the data alone). -/
+def atomGoals (old new : Expr) : MetaM (Option (Expr × Expr)) := do
+  let xs ← (← getLCtx).getFVars.filterM fun x => return !(← isProp (← inferType x))
+  let g1 ← mkForallFVars xs (← mkArrow new old)
+  let g2 ← mkForallFVars xs (← mkArrow old new)
+  if g1.hasFVar || g2.hasFVar then return none
+  return some (g1, g2)
+
+/-- Tactics that compare an old and a new atom. -/
+def atomTactics : List String := ["intros; omega", "intros; linarith", "intros; simp_all"]
+
+def provesCheaply (goal : Expr) : MetaM Bool := do
+  for src in atomTactics do
+    if let some tac ← parseTactic? s!"({src})" then
+      if ← closesBy goal tac (tacticHeartbeats / 4) then return true
+  return false
+
+/-- Decide the direction of a change inside an atom: `none` if the new atom is
+equivalent to the old one (the mutant changes nothing). -/
+def resolve (c : Cand) : MetaM (Option Cand) := do
+  let some (g1, g2) := c.goals? | return some c
+  let s ← provesCheaply g1
+  let w ← provesCheaply g2
+  if s && w then return none
+  return some { c with goals? := none, atomDir := if s then 1 else if w then -1 else 0 }
+
+/-- Polarity of the explicit arguments under head constant `c`, at polarity `pol`. -/
+def argPolarity (c : Name) (pol : Int) : Int :=
+  if c == ``Not then -pol
+  else if c == ``And || c == ``Or || c == ``Exists then pol
+  else 0
+
+/-- Every single-site change inside `e`, which sits at polarity `pol`. Binders are
+opened with local variables, so every subterm handed to `nodeMuts` is closed up to
+those variables. -/
+partial def walk (e : Expr) (pol : Int) (site : String) : MetaM (Array Cand) := do
+  let mut out : Array Cand := (← nodeMuts e).map fun (op, d, e') =>
+    { op, site, atomDir := d, pol, expr := e' }
+  match e with
+  | .mdata m b =>
+    for c in ← walk b pol site do out := out.push { c with expr := .mdata m c.expr }
+  | .forallE n t b bi =>
+    if ← isProp t then
+      for c in ← walk t (-pol) site do out := out.push { c with expr := .forallE n c.expr b bi }
+    let inner ← withLocalDecl n bi t fun x => do
+      (← walk (b.instantiate1 x) pol site).mapM fun c => return { c with expr := ← mkForallFVars #[x] c.expr }
+    out := out ++ inner
+    -- `∀ x, P x` → `∃ x, P x` for a data variable inside the statement
+    unless ← isProp t do
+      if ← isProp (mkForall n bi t b) then
+        try
+          let lvl ← getLevel t
+          out := out.push { op := "∀→∃", site, atomDir := if ← isInhabited t then -1 else 0, pol,
+                            expr := mkApp2 (mkConst ``Exists [lvl]) t (.lam n t b bi) }
+        catch _ => pure ()
+  | .lam n t b bi =>
+    let inner ← withLocalDecl n bi t fun x => do
+      (← walk (b.instantiate1 x) pol site).mapM fun c => return { c with expr := ← mkLambdaFVars #[x] c.expr }
+    out := out ++ inner
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    if fn.isConstOf ``OfNat.ofNat then return out
+    let finfo ← try some <$> getFunInfoNArgs fn args.size catch _ => pure none
+    let p := match fn with
+      | .const c _ => argPolarity c pol
+      | _ => 0
+    -- `e` is an atom at a known polarity whose arguments are not: a change inside it
+    -- gets its direction from comparing the old and new atom (`atomGoals`)
+    let atom := p == 0 && pol != 0 && (← isProp e)
+    for i in [0:args.size] do
+      -- implicit and instance arguments are types and instances: leave them alone
+      if let some fi := finfo then
+        if let some pi := fi.paramInfo[i]? then
+          unless pi.binderInfo.isExplicit do continue
+      for c in ← walk args[i]! p site do
+        let e' := mkAppN fn (args.set! i c.expr)
+        if atom && c.pol == 0 && c.goals?.isNone then
+          out := out.push { c with expr := e', pol, goals? := ← atomGoals e e' }
+        else
+          out := out.push { c with expr := e' }
+  | _ => pure ()
+  return out
+
+/-- The top-level binders: hypotheses get their own site; the conclusion is at
+positive polarity and can also be replaced by `False`. -/
+partial def walkTop (e : Expr) (idx : Nat := 0) : MetaM (Array Cand) := do
+  match e with
+  | .mdata m b => return (← walkTop b idx).map fun c => { c with expr := .mdata m c.expr }
+  | .forallE n t b bi =>
+    let mut out := #[]
+    if ← isProp t then
+      for c in ← walk t (-1) (hypLabel n idx) do out := out.push { c with expr := .forallE n c.expr b bi }
+    let inner ← withLocalDecl n bi t fun x => do
+      (← walkTop (b.instantiate1 x) (idx + 1)).mapM fun c => return { c with expr := ← mkForallFVars #[x] c.expr }
+    return out ++ inner
+  | _ =>
+    let base ← walk e 1 "conclusion"
+    if e.isConstOf ``False then return base
+    return #[{ op := "conclusion→False", site := "conclusion", atomDir := 1, pol := 1, expr := mkConst ``False }] ++ base
+
+/-- Drop one top-level hypothesis that nothing later depends on. -/
+def dropHyps (ty : Expr) : MetaM (Array Cand) :=
+  forallTelescope ty fun xs concl => do
+    let mut out := #[]
+    for i in [0:xs.size] do
+      let x := xs[i]!
+      let ld ← x.fvarId!.getDecl
+      unless ← isProp ld.type do continue
+      let used ← (xs.extract (i+1) xs.size).anyM fun y => return (← inferType y).containsFVar x.fvarId!
+      if used || concl.containsFVar x.fvarId! then continue
+      out := out.push { op := "drop hypothesis", site := hypLabel ld.userName i, atomDir := 1, pol := 1,
+                        expr := ← mkForallFVars (xs.toList.eraseIdx i).toArray concl, dropIdx := some i }
+    return out
+
+/-- At most this many mutants per theorem besides dropped hypotheses and `conclusion→False`. -/
+def maxOther : Nat := /-MAX_OTHER-/14
+
+structure Mutant where
+  id : Nat
+  cand : Cand
+
+/-- The mutants of `ty`, in a deterministic order (so `#leanmut_declare` can name them
+by id): every dropped hypothesis and `conclusion→False`, then the other operators taken
+in turn (round robin), up to `maxOther`. Ill-typed mutants are removed and weaker ones
+counted. -/
+def mutantsOf (ty : Expr) : MetaM (Array Mutant × Nat × Nat × Nat) := do
+  let all := (← dropHyps ty) ++ (← walkTop ty)
+  let mut ok : Array Cand := #[]
+  let mut illTyped := 0
+  let mut weaker := 0
+  let mut equivalent := 0
+  for c in all do
+    if c.expr == ty then continue
+    unless (← isTypeCorrect c.expr) && (← isProp c.expr) do illTyped := illTyped + 1; continue
+    if c.goals?.isNone && c.direction == "weaker" then weaker := weaker + 1; continue
+    ok := ok.push c
+  let always := ok.filter fun c => c.op == "drop hypothesis" || c.op == "conclusion→False"
+  let rest := ok.filter fun c => !(c.op == "drop hypothesis" || c.op == "conclusion→False")
+  -- round robin over operators, in order of first appearance; a change inside an atom
+  -- has its direction decided only when its turn comes
+  let mut ops : Array String := #[]
+  for c in rest do
+    unless ops.contains c.op do ops := ops.push c.op
+  let groups := ops.map fun o => rest.filter (·.op == o)
+  let mut next := groups.map fun _ => 0
+  let mut picked : Array Cand := #[]
+  while picked.size < maxOther && (List.range groups.size).any (fun g => next[g]! < groups[g]!.size) do
+    for g in [0:groups.size] do
+      if picked.size ≥ maxOther then break
+      -- the group's next candidate that is not weaker or equivalent
+      let mut found := false
+      while !found && next[g]! < groups[g]!.size do
+        let c := groups[g]![next[g]!]!
+        next := next.set! g (next[g]! + 1)
+        match ← resolve c with
+        | none => equivalent := equivalent + 1
+        | some c =>
+          if c.direction == "weaker" then weaker := weaker + 1
+          else picked := picked.push c; found := true
+  let chosen := always ++ picked
+  return ((List.range chosen.size).toArray.zip chosen |>.map fun (i, c) => { id := i, cand := c },
+    illTyped, weaker, equivalent)
+
+/-! ### Re-running the original proof -/
+
+/-- Names bound by the declaration signature's binders, in order (`none` for `_`
+and anonymous instance binders). -/
+def sigBinders (cmd : Syntax) : Array (Option Name) :=
+  match cmd.find? (·.getKind == ``Lean.Parser.Command.declSig) with
+  | none => #[]
+  | some sig => sig[0].getArgs.foldl (init := #[]) fun acc b =>
+      let k := b.getKind
+      if k == ``Lean.Parser.Term.explicitBinder || k == ``Lean.Parser.Term.implicitBinder ||
+          k == ``Lean.Parser.Term.strictImplicitBinder then
+        acc ++ b[1].getArgs.map fun i => if i.isIdent then some i.getId
+          else if i[0].isIdent then some i[0].getId else none
+      else if k == ``Lean.Parser.Term.instBinder then
+        acc.push (if b[1].getNumArgs > 0 && b[1][0].isIdent then some b[1][0].getId else none)
+      else if b.isIdent then acc.push (some b.getId)
+      else acc.push none
+
+/-- The proof: the term after `:=`, if the declaration is `theorem … := term` (no
+`where`, no equation-style definition). -/
+def proofTerm (cmd : Syntax) : Except String Syntax := do
+  let some v := cmd.find? (·.getKind == ``Lean.Parser.Command.declValSimple)
+    | throw "not a `:= proof` declaration (equations or no value)"
+  if v.getNumArgs > 3 && !v[3].isMissing && v[3].getNumArgs > 0 then throw "has a `where` clause"
+  return v[1]
+
+/-- Top-level binder names of a type. -/
+partial def topBinders (e : Expr) (acc : Array Name := #[]) : Array Name :=
+  match e.consumeMData with
+  | .forallE n _ b _ => topBinders b (acc.push n)
+  | _ => acc
+
+/-- How the original proof is re-run: the source proof and the names of the binders
+the signature introduces (section variables and auto-bound implicits first). -/
+structure Replay where
+  proof : Syntax
+  names : Array Name
+
+/-- Read the declaration of `n` back from the current file and parse it. -/
+def replayOf (n : Name) (ty : Expr) : CommandElabM (Except String Replay) := do
+  let some ranges ← findDeclarationRanges? n | return .error "no source range"
+  let fm ← getFileMap
+  let a := (fm.ofPosition ranges.range.pos).byteIdx
+  let b := (fm.ofPosition ranges.range.endPos).byteIdx
+  let some src := String.fromUTF8? (fm.source.toUTF8.extract a b) | return .error "bad source range"
+  let cmd ← match Parser.runParserCategory (← getEnv) `command src with
+    | .ok s => pure s
+    | .error e => return .error s!"cannot re-parse the declaration: {e}"
+  let proof ← match proofTerm cmd with
+    | .ok p => pure p
+    | .error e => return .error e
+  let sig := sigBinders cmd
+  let tys := topBinders ty
+  -- binders before the signature's own: section variables and auto-bound implicits
+  let mut extra := 0
+  match (List.range sig.size).find? (fun i => sig[i]!.isSome) with
+  | some i =>
+    let nm := sig[i]!.get!
+    match (List.range tys.size).find? (fun j => tys[j]!.eraseMacroScopes == nm) with
+    | some j => if j ≥ i then extra := j - i else return .error "signature binders not found in the type"
+    | none => return .error "signature binders not found in the type"
+  | none => pure ()
+  let nSig := extra + sig.size
+  if nSig > tys.size then return .error "more signature binders than the type has"
+  return .ok { proof, names := tys.extract 0 nSig }
+
+/-- The tactic that re-runs the proof on a goal `∀ binders, statement`: introduce the
+signature's binders under their own names, then the original tactic block (or `exact`
+the original term). -/
+def replayTactic (r : Replay) (drop : Option Nat) : TermElabM Syntax := do
+  let mut ids : Array (TSyntax `term) := #[]
+  for i in [0:r.names.size] do
+    if drop == some i then continue
+    let n := r.names[i]!
+    ids := ids.push (← if n.hasMacroScopes || n.isAnonymous then `(_) else pure ⟨mkIdent n⟩)
+  let body ← match r.proof with
+    | `(by $seq:tacticSeq) => `(tactic| ($seq))
+    | t => `(tactic| exact $(⟨t⟩))
+  if ids.isEmpty then return body
+  `(tactic| (intro $ids*; $(⟨body⟩)))
+
+/-! ### Judging a mutant -/
+
+/-- Tactics tried when the original proof fails (each after `intros`). -/
+def proveBattery : List (String × String) :=
+  triviality ++ [("simp_all", "simp_all"), ("linarith", "linarith"), ("nlinarith", "nlinarith"),
+    ("norm_num", "norm_num at *")]
+
+/-- Tactics tried on the negation of a mutant. -/
+def refuteTactics : List (String × String) :=
+  [("decide", "decide"), ("simp", "simp"), ("norm_num", "norm_num"),
+   ("grind", "intro h; grind"), ("simp_all", "intro h; simp_all")]
+
+/-- A counterexample at small values, checked by `decide`: leanaudit's witness search
+over ℕ/ℤ/Bool variables, after trying `True`/`False` for each `Prop` variable. -/
+def smallCounterexample (m : Expr) : MetaM (Option String) :=
+  forallTelescope m fun xs concl => do
+    let mut props := #[]
+    for x in xs do
+      if (← inferType x).isProp then props := props.push x
+    if props.isEmpty || props.size > 3 then
+      return (← witnessSearch xs concl).conclusionFailsAtWitness
+    let others := xs.filter fun x => !props.contains x
+    let lam ← mkLambdaFVars props (← mkForallFVars others concl)
+    let mut assignments : Array (Array Expr) := #[#[]]
+    for _ in props do
+      assignments := assignments.flatMap fun a => #[a.push (mkConst ``True), a.push (mkConst ``False)]
+    for a in assignments do
+      let inst := lam.beta a
+      let names ← props.mapM fun p => return (← p.fvarId!.getUserName).eraseMacroScopes.toString
+      let vals := ", ".intercalate ((names.zip a).toList.map fun (n, v) => s!"{n} = {v}")
+      if !inst.hasFVar then
+        if (← decideAt inst) == some false then return some vals
+      else
+        let r ← forallTelescope inst fun ys c => witnessSearch ys c
+        if let some w := r.conclusionFailsAtWitness then return some s!"{vals}, {w}"
+    return none
+
+structure MutResult where
+  id : Nat
+  op : String
+  site : String
+  direction : String
+  statement : String
+  /-- proved-by-original-proof | proved-by-automation |
+  refuted-by-decide | refuted-by-automation | unknown | error -/
+  result : String
+  method : String := ""
+  counterexample : Option String := none
+  ms : Nat := 0
+  deriving ToJson
+
+def judge (replay? : Option Replay) (replayHb : Nat) (m : Mutant) : TermElabM MutResult := do
+  let t0 ← IO.monoMsNow
+  let c := m.cand
+  let base : MutResult := { id := m.id, op := c.op, site := c.site, direction := c.direction,
+                            statement := truncate (← pp c.expr) 2000, result := "unknown" }
+  let fin (r : MutResult) : TermElabM MutResult := do return { r with ms := (← IO.monoMsNow) - t0 }
+  if let some r := replay? then
+    let tac ← replayTactic r c.dropIdx
+    if ← closesBy c.expr tac replayHb then
+      return ← fin { base with result := "proved-by-original-proof" }
+  if let some t ← withBudget (tryAutomationWith proveBattery c.expr) then
+    return ← fin { base with result := "proved-by-automation", method := t }
+  if let some at_ ← withBudget (smallCounterexample c.expr) then
+    return ← fin { base with result := "refuted-by-decide", method := "decide", counterexample := some at_ }
+  let refuted ← withBudget do
+    for (name, src) in refuteTactics do
+      if let some tac ← parseTactic? s!"({src})" then
+        if ← closesBy (mkNot c.expr) tac then return some name
+    return none
+  if let some t := refuted then
+    return ← fin { base with result := "refuted-by-automation", method := t }
+  fin base
+
+/-- `#leanmut T` or `#leanmut T heartbeats`: mutate `T` and print one
+`LEANMUT_JSON {…}` line. -/
+syntax (name := leanmutCmd) "#leanmut " ident (ppSpace num)? : command
+
+@[command_elab leanmutCmd] def elabLeanMut : CommandElab := fun stx => do
+  let t0 ← IO.monoMsNow
+  let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo stx[1]
+  let some ci := (← getEnv).find? n | throwError "unknown {n}"
+  let ty := ci.type
+  let optHb := maxHeartbeats.get (← getOptions)
+  let replayHb := match stx[2].getOptional? with
+    | some h => h.isNatLit?.getD optHb
+    | none => optHb
+  let replayE ← replayOf n ty
+  -- control: the replay must prove the unchanged statement, or it is not used
+  let (replay?, control) ← match replayE with
+    | .error e => pure (none, s!"unsupported: {e}")
+    | .ok r => do
+      let tac ← liftTermElabM <| replayTactic r none
+      if ← liftTermElabM (closesBy ty tac replayHb) then pure (some r, "ok")
+      else pure (none, "failed: the re-run proof does not prove the unchanged statement")
+  let (muts, illTyped, weaker, equivalent) ← liftTermElabM <| withBudget (factor := 40) (mutantsOf ty)
+  let results ← liftTermElabM <| parallelMap muts (judge replay? replayHb)
+    (fun m e => { id := m.id, op := m.cand.op, site := m.cand.site, direction := m.cand.direction,
+                  statement := "", result := "error", method := truncate e 300 })
+  let hyps ← liftTermElabM <| forallTelescope ty fun xs _ => xs.filterMapM fun x => do
+    let ld ← x.fvarId!.getDecl
+    if ← isProp ld.type then return some (Json.mkObj [("name", toJson (hypName ld.userName)),
+      ("type", toJson (truncate (← pp ld.type) 300))])
+    else return none
+  let j := Json.mkObj [
+    ("theorem", toJson n.toString),
+    ("line", toJson ((← findDeclarationRanges? n).map (·.range.pos.line) |>.getD 0)),
+    ("statement", toJson (truncate (← liftTermElabM (pp ty)) 2000)),
+    ("replay", toJson control),
+    ("replayHeartbeats", toJson replayHb),
+    ("hypotheses", Json.arr hyps),
+    ("illTyped", toJson illTyped), ("weakerSkipped", toJson weaker),
+    ("equivalentSkipped", toJson equivalent),
+    ("mutants", toJson results),
+    ("ms", toJson ((← IO.monoMsNow) - t0))]
+  IO.println s!"LEANMUT_JSON {j.compress}"
+where
+  hypName (n : Name) : String :=
+    if n.hasMacroScopes then toString n.eraseMacroScopes ++ "✝" else toString n
+
+/-- `#leanmut_declare T i j …`: add mutants `i j …` of `T` as `sorry` theorems
+`T._mut<i>`, for random testing (`#leanaudit_random`) in a separate process. -/
+syntax (name := leanmutDeclareCmd) "#leanmut_declare " ident (ppSpace num)* : command
+
+@[command_elab leanmutDeclareCmd] def elabLeanMutDeclare : CommandElab := fun stx => do
+  let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo stx[1]
+  let some ci := (← getEnv).find? n | throwError "unknown {n}"
+  let ids := stx[2].getArgs.filterMap (·.isNatLit?)
+  let (muts, _, _, _) ← liftTermElabM <| withBudget (factor := 40) (mutantsOf ci.type)
+  for m in muts do
+    unless ids.contains m.id do continue
+    try
+      let value ← liftTermElabM <| mkSorry m.cand.expr false
+      liftCoreM <| addDecl (.thmDecl { name := n.str s!"_mut{m.id}", levelParams := ci.levelParams,
+                                         type := m.cand.expr, value })
+    catch _ => pure ()
+
+end LeanMutant

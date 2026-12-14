@@ -1,0 +1,8 @@
+__pycache__/
+.leanmutant/
+.leanaudit/
+.lake/
+selftest/report.md
+selftest/out.json
+bench/out/
+*.olean

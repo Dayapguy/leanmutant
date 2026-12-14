@@ -1,0 +1,46 @@
+/-! Toy theorems with known answers for `selftest.py` (core Lean only, no Mathlib). -/
+
+/-- `h` is never used. -/
+theorem unused_hyp (n : Nat) (h : n > 5) : n + 0 = n := by simp
+
+/-- `omega` sees `h` but doesn't need it. -/
+theorem used_not_needed (a b : Nat) (h : a ≤ b) : a ≤ a + b := by omega
+
+/-- Tight: `h` is needed and the conclusion can't be strengthened. -/
+theorem needed (n : Nat) (h : 0 < n) : 1 ≤ n := by omega
+
+/-- The hypotheses contradict each other. -/
+theorem vacuous (n : Nat) (h1 : n < 2) (h2 : n > 5) : n = 100 := by omega
+
+/-- Truncated subtraction: the constant 10 hardly matters. -/
+theorem truncated (n : Nat) (h : n ≤ 7) : n - 10 = 0 := by omega
+
+/-- Tight, two variables. -/
+theorem tight (a b : Nat) (h : a < b) : a + 1 ≤ b := by omega
+
+/-- A term-mode proof. -/
+theorem term_mode (p q : Prop) (hp : p) (hq : q) : p := hp
+
+/-- An existential with an explicit witness. -/
+theorem exists_square : ∃ n : Nat, n * n = 16 := ⟨4, rfl⟩
+
+/-- Auto-bound and anonymous instance binders. -/
+theorem inst_binders {α : Type} [Inhabited α] (x : α) (h : x = x) : (default : α) = default := rfl
+
+section
+variable (k : Nat)
+
+/-- A section variable comes before the signature's binders. -/
+theorem with_variable (h : k > 2) : k ≠ 0 := by omega
+end
+
+namespace Foo
+
+/-- Inside a namespace, with a term proof that names the hypothesis. -/
+theorem in_namespace (n : Nat) (h : n ≠ 0) : 0 < n := Nat.pos_of_ne_zero h
+
+end Foo
+
+set_option maxHeartbeats 400000 in
+/-- Behind `set_option … in`. -/
+theorem with_option (a : Nat) (h : a = 3) : a * a = 9 := by subst h; rfl

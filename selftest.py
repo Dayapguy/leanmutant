@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Self-test: run leanmutant on selftest/Toy.lean (core Lean only) and check every
+theorem's verdict and the needed/not-needed reading of its hypotheses."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import leanmutant  # noqa: E402
+
+# theorem -> (verdict, {hypothesis: "needed" | "not needed" | "unknown"})
+EXPECTED = {
+    "unused_hyp": ("SLACK", {"h": "not needed"}),
+    "used_not_needed": ("SLACK", {"h": "not needed"}),
+    "needed": ("OK", {"h": "needed"}),
+    "vacuous": ("FLAG", {"h1": "needed", "h2": "needed"}),
+    # the counterexample n = 11 is beyond the small-value search; Plausible (Mathlib) finds it
+    "truncated": ("SLACK", {"h": "unknown"}),
+    "tight": ("OK", {"h": "needed"}),
+    "term_mode": ("SLACK", {"hp": "needed", "hq": "not needed"}),
+    "exists_square": ("OK", {}),
+    "inst_binders": ("SLACK", {"h": "not needed"}),
+    "with_variable": ("REVIEW", {"h": "needed"}),
+    "Foo.in_namespace": ("OK", {"h": "needed"}),
+    "with_option": ("OK", {"h": "needed"}),
+}
+
+
+def reading(drop: dict | None) -> str:
+    if drop is None:
+        return "not tested"
+    if drop["result"] in leanmutant.REFUTED:
+        return "needed"
+    if drop["result"] in leanmutant.PROVED:
+        return "not needed"
+    return "unknown"
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "out.json"
+        p = subprocess.run([sys.executable, str(HERE / "leanmutant.py"), str(HERE / "selftest" / "Toy.lean"),
+                            "--out", str(Path(d) / "report.md"), "--json", str(out), *sys.argv[1:]],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        if not out.exists():
+            print(p.stdout, p.stderr)
+            return 1
+        recs = json.loads(out.read_text(encoding="utf-8"))
+    got = {t["theorem"]: t for r in recs for t in r["theorems"]}
+    bad = 0
+    for name, (verdict, hyps) in EXPECTED.items():
+        t = got.get(name)
+        if t is None:
+            print(f"FAIL {name}: missing")
+            bad += 1
+            continue
+        c = leanmutant.classify(t)
+        problems = []
+        if t["replay"] != "ok":
+            problems.append(f"replay {t['replay']}")
+        if c["verdict"] != verdict:
+            problems.append(f"verdict {c['verdict']}, expected {verdict}")
+        seen = {h["name"]: reading(drop) for h, drop in c["hyps"]}
+        for h, want in hyps.items():
+            if seen.get(h) != want:
+                problems.append(f"{h}: {seen.get(h)}, expected {want}")
+        print(("FAIL " if problems else "ok   ") + name + (": " + "; ".join(problems) if problems else ""))
+        bad += bool(problems)
+    print(f"{len(EXPECTED) - bad}/{len(EXPECTED)} passed")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
