@@ -156,6 +156,7 @@ def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, tim
     for line in out.splitlines():
         if line.startswith("LEANMUT_JSON "):
             t = json.loads(line[len("LEANMUT_JSON "):])
+            t["theorem"] = display_name(t["theorem"])
             # Lean reports lines of the copy; give the original file's line
             orig = next((i for n, i, _ in thms if t["theorem"] == n or t["theorem"].endswith("." + n)), None)
             if orig is not None:
@@ -195,6 +196,8 @@ def random_pass(la, project: Path, f: Path, text: str, thms, rec: dict, env: dic
     names = [f"{k}._mut{i}" for k, ids in todo.items() for i in ids]
     tag = "LeanMutRandom_" + re.sub(r"\W", "_", f.stem)
     res = la.random_pass(project, prefix, names, timeout, tag=tag, env=env)
+    # private theorems come back under the random-testing file's private prefix
+    res = {display_name(k): v for k, v in res.items()}
     for t in rec["theorems"]:
         for m in t["mutants"]:
             r = res.get(f"{t['theorem']}._mut{m['id']}")
@@ -244,9 +247,8 @@ def classify(t: dict) -> dict:
             raise_to("SLACK")
             findings.append(("SLACK", f"{m['site'].replace('hyp ', 'hypothesis ')} is not needed: "
                                       f"{how} proves the statement without it"))
-        elif m["direction"] == "incomparable":
-            raise_to("SLACK")
-            findings.append(("SLACK", f"`{m['op']}` in {m['site']} still holds (proved by {how})"))
+        # an incomparable change to a hypothesis that still holds says little about the
+        # statement (`#P = 2 * n` → `#P = 1 * n`): listed in the table only
     if verdict == "FLAG":
         # with contradictory hypotheses every other change is proved too
         findings = [f for f in findings if f[0] == "FLAG"]
@@ -261,6 +263,12 @@ def classify(t: dict) -> dict:
             "proved": sum(m["result"] in PROVED for m in judged),
             "refuted": sum(m["result"] in REFUTED for m in judged),
             "unknown": sum(m["result"] == "unknown" for m in judged)}
+
+
+def display_name(n: str) -> str:
+    """`_private.«.leanmutant».A15_mut.0.foo` → `foo` (private names carry the copy's module)."""
+    m = re.match(r"_private\..*?\.0\.(.+)$", n)
+    return m.group(1) if m else n
 
 
 def short(s: str, n: int = 240) -> str:
@@ -342,7 +350,8 @@ def render(recs: list[dict]) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="+", type=Path)
+    ap.add_argument("files", nargs="*", type=Path)
+    ap.add_argument("--render", type=Path, metavar="JSON", help="only re-render a report from a saved --json file")
     ap.add_argument("--theorems", nargs="*", help="only these theorems (default: every theorem and lemma)")
     ap.add_argument("--project", type=Path, help="Lake project (default: the nearest lakefile above the file)")
     ap.add_argument("--leanaudit", type=Path, default=HERE.parent / "leanaudit")
@@ -357,6 +366,16 @@ def main() -> None:
     ap.add_argument("--no-random", action="store_true", help="skip random testing (Plausible)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
+    if a.render:
+        recs = json.loads(a.render.read_text(encoding="utf-8"))
+        for r in recs:
+            for t in r["theorems"]:
+                t["theorem"] = display_name(t["theorem"])
+        a.out.write_text(render(recs), encoding="utf-8")
+        print(f"report: {a.out}")
+        return
+    if not a.files:
+        ap.error("no files given")
 
     la = load_leanaudit(a.leanaudit.resolve())
     files = [f.resolve() for f in a.files]
