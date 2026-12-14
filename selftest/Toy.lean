@@ -30,7 +30,8 @@ theorem inst_binders {α : Type} [Inhabited α] (x : α) (h : x = x) : (default 
 section
 variable (k : Nat)
 
-/-- A section variable comes before the signature's binders. -/
+/-- A section variable comes before the signature's binders. `k > 1` would do (SLACK); under
+`k > 2`, `k ≠ 1` says the same as `k ≠ 0`, so that change is skipped, not reported. -/
 theorem with_variable (h : k > 2) : k ≠ 0 := by omega
 end
 

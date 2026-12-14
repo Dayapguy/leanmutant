@@ -126,17 +126,20 @@ def nodeMuts (e : Expr) : MetaM (Array (String × Int × Expr)) := do
     catch _ => pure ()
   return out
 
-/-- `∀ data variables, new → old` and `∀ data variables, old → new`, or `none` when an
-atom mentions a hypothesis (then it can't be closed over the data alone). -/
+/-- `new → old` and `old → new` under everything in scope: the variables and the
+hypotheses that come before the atom, so a change is compared where it sits. -/
 def atomGoals (old new : Expr) : MetaM (Option (Expr × Expr)) := do
-  let xs ← (← getLCtx).getFVars.filterM fun x => return !(← isProp (← inferType x))
+  let xs := (← getLCtx).getFVars
   let g1 ← mkForallFVars xs (← mkArrow new old)
   let g2 ← mkForallFVars xs (← mkArrow old new)
   if g1.hasFVar || g2.hasFVar then return none
   return some (g1, g2)
 
 /-- Tactics that compare an old and a new atom. -/
-def atomTactics : List String := ["decide", "intros; omega", "intros; linarith", "intros; simp_all"]
+def atomTactics : List String := ["decide", "intros; omega", "intros; linarith", "intros; simp_all",
+  -- monotonicity: `a ≤ c` from `b ≤ c` and `a ≤ b` (and the `<` and right-hand variants),
+  -- the side goal closed by `gcongr` (Mathlib only; unparsable without it)
+  "intros; rename_i h; first | exact le_trans (by gcongr <;> norm_num) h | exact lt_of_le_of_lt (by gcongr <;> norm_num) h | exact le_trans h (by gcongr <;> norm_num) | exact lt_of_lt_of_le h (by gcongr <;> norm_num)"]
 
 def provesCheaply (goal : Expr) : MetaM Bool := do
   for src in atomTactics do
@@ -388,21 +391,30 @@ def refuteTactics : List (String × String) :=
   [("decide", "decide"), ("simp", "simp"), ("norm_num", "norm_num"),
    ("grind", "intro h; grind"), ("simp_all", "intro h; simp_all")]
 
-/-- `fun k => k == 0`, `fun k => k != 0` (to `Bool`), or `id`, `fun k => k + 1` (to `ℕ`). -/
-def simpleNatFunctions (toBool : Bool) : MetaM (Array Expr) := do
-  let srcs := if toBool then ["fun (k : Nat) => k == 0", "fun (k : Nat) => k != 0"]
-    else ["fun (k : Nat) => k", "fun (k : Nat) => k + 1"]
+/-- Elaborate each source term (at type `t` if given); skip the ones that fail. -/
+def elabTerms (srcs : List String) (t : Option Expr := none) : MetaM (Array Expr) := do
   let mut out := #[]
   for src in srcs do
     if let .ok stx := Parser.runParserCategory (← getEnv) `term src then
       try
         let e ← Term.TermElabM.run' (do
-          let v ← Term.elabTerm stx none
+          let v ← Term.elabTerm stx t
           Term.synthesizeSyntheticMVarsNoPostponing
           instantiateMVars v)
         unless e.hasMVar do out := out.push e
       catch _ => pure ()
   return out
+
+/-- `fun k => k == 0`, `fun k => k != 0` (to `Bool`), or `id`, `fun k => k + 1` (to `ℕ`). -/
+def simpleNatFunctions (toBool : Bool) : MetaM (Array Expr) :=
+  elabTerms (if toBool then ["fun (k : Nat) => k == 0", "fun (k : Nat) => k != 0"]
+    else ["fun (k : Nat) => k", "fun (k : Nat) => k + 1"])
+
+/-- ℝ and ℚ (by name: Mathlib may not be loaded). -/
+def isField (t : Expr) : Bool := t.isConstOf `Real || t.isConstOf `Rat
+
+/-- Small rationals, most useful first (squares help with `√`). -/
+def fieldValueSrcs : List String := ["0", "1", "-1", "2", "1/2", "4", "-2", "3", "-1/2"]
 
 /-- Small values to try for a variable of type `t` (`none`: type not covered). -/
 partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
@@ -411,6 +423,9 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
   if t.isConstOf ``Int then
     return some (((List.range 9).toArray.map fun (i : Nat) => (Int.ofNat i - 4 : Int)).map toExpr)
   if t.isConstOf ``Bool then return some #[toExpr false, toExpr true]
+  if isField t then
+    let vs ← elabTerms fieldValueSrcs t
+    return if vs.isEmpty then none else some vs
   if t.isProp then return some #[mkConst ``True, mkConst ``False]
   if t.isAppOfArity ``List 1 && t.appArg!.isConstOf ``Nat then
     let ls : List (List Nat) := [[], [0], [1], [2], [0, 0], [0, 1], [1, 0], [1, 1], [2, 1], [1, 2, 3]]
@@ -428,14 +443,33 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
         let consts := (vs.extract 0 3).map fun v => Expr.lam n d v bi
         let more ← if d.isConstOf ``Nat && (c.isConstOf ``Bool || c.isConstOf ``Nat) then
             simpleNatFunctions (c.isConstOf ``Bool)
+          else if isField d && d == c then
+            elabTerms ["fun x => x", "fun x => x + 1", "fun x => 2 * x", "fun x => -x"] t
           else pure #[]
         return some (consts ++ more)
   return none
 
-/-- A counterexample at small values, checked by `decide`: values for every data variable
-(ℕ, ℤ, Bool, Prop, lists, options and pairs of naturals, constant functions) such that every
-hypothesis decides to true and the conclusion to false. -/
-def smallCounterexample (m : Expr) : MetaM (Option String) :=
+/-- Has the `withBudget` around us run out? -/
+def overBudget : MetaM Bool := do
+  match (← getOptions).find? `leanaudit.stopAt with
+  | some (.ofNat n) => return (← IO.getNumHeartbeats) ≥ n
+  | _ => return false
+
+/-- Truth value of a closed statement: `decide`, then (with `norm` given) `norm_num`
+on it and on its negation. Both are kernel-checked. -/
+def evalAt (norm : Option Syntax) (p : Expr) : MetaM (Option Bool) := do
+  if let some b ← decideAt p then return some b
+  let some tac := norm | return none
+  if p.hasFVar || p.hasMVar then return none
+  if ← closesBy p tac (tacticHeartbeats / 4) then return some true
+  if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return some false
+  return none
+
+/-- A counterexample at small values, checked by `decide` (or by `norm_num` when a
+variable is real or rational): values for every data variable (ℕ, ℤ, ℚ, ℝ, Bool, Prop,
+lists, options and pairs of naturals, simple functions) such that every hypothesis
+evaluates to true and the conclusion to false. -/
+def smallCounterexample (m : Expr) : MetaM (Option (String × String)) :=
   forallTelescope m fun xs concl => do
     let mut data := #[]
     let mut hyps := #[]
@@ -451,18 +485,37 @@ def smallCounterexample (m : Expr) : MetaM (Option String) :=
       match ← smallValues (← inferType x) with
       | some c => cands := cands.push c
       | none => return none
+    -- with a real or rational variable, evaluate with `norm_num` too, and keep the search
+    -- small and balanced (as many values per variable as fit in 150 assignments)
+    let fieldVar ← data.anyM fun x => return isField (← instantiateMVars (← inferType x))
+    let norm ← if fieldVar then parseTactic? "norm_num" else pure none
+    if fieldVar then
+      let per := (List.range 10).foldl (fun k i => if i ^ data.size ≤ 150 then i else k) 1
+      cands := cands.map (·.extract 0 per)
     let mut assignments : Array (Array Expr) := #[#[]]
     for c in cands do
       assignments := (assignments.flatMap fun a => c.map (a.push ·)).extract 0 600
+    let mut tried := 0
+    let mut decided := 0
     for a in assignments do
+      if ← overBudget then return none
+      -- nothing settles after 30 tries: the statement is out of reach
+      if tried ≥ 30 && decided == 0 then return none
       let mut ok := true
       for h in hyps do
-        if (← decideAt (h.replaceFVars data a)) != some true then ok := false; break
+        tried := tried + 1
+        let v ← evalAt norm (h.replaceFVars data a)
+        if v.isSome then decided := decided + 1
+        if v != some true then ok := false; break
       unless ok do continue
-      if (← decideAt (concl.replaceFVars data a)) == some false then
+      tried := tried + 1
+      let v ← evalAt norm (concl.replaceFVars data a)
+      if v.isSome then decided := decided + 1
+      if v == some false then
         let names ← data.mapM fun x => return (← x.fvarId!.getUserName).eraseMacroScopes.toString
         let vals ← a.mapM pp
-        return some (", ".intercalate ((names.zip vals).toList.map fun (n, v) => s!"{n} = {v}"))
+        return some (", ".intercalate ((names.zip vals).toList.map fun (n, v) => s!"{n} = {v}"),
+          if norm.isSome then "norm_num" else "decide")
     return none
 
 structure MutResult where
@@ -491,8 +544,8 @@ def judge (replay? : Option Replay) (replayHb : Nat) (m : Mutant) : TermElabM Mu
       return ← fin { base with result := "proved-by-original-proof" }
   if let some t ← withBudget (tryAutomationWith proveBattery c.expr) then
     return ← fin { base with result := "proved-by-automation", method := t }
-  if let some at_ ← withBudget (smallCounterexample c.expr) then
-    return ← fin { base with result := "refuted-by-decide", method := "decide", counterexample := some at_ }
+  if let some (at_, how) ← withBudget (smallCounterexample c.expr) then
+    return ← fin { base with result := "refuted-by-decide", method := how, counterexample := some at_ }
   let refuted ← withBudget do
     for (name, src) in refuteTactics do
       if let some tac ← parseTactic? s!"({src})" then

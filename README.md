@@ -93,8 +93,10 @@ original), *weaker* (implied by it) or *incomparable*. The polarity of the
 changed place is tracked through `→`, `¬`, `∧`, `∨` and `∃`: `≤` → `<` makes a
 conclusion stronger but a hypothesis weaker. For a change inside an atom (the
 `5` in `n > 5`), Lean compares the old and the new atom over all values of the
-variables (`decide`, `omega`, `linarith`, `simp_all`): `n > 6` implies `n > 5`, so in a
-hypothesis that change makes the statement weaker. Weaker mutants follow from
+variables, under the hypotheses that come before it (`decide`, `omega`,
+`linarith`, `simp_all`, and with Mathlib a `gcongr` monotonicity step):
+`n > 6` implies `n > 5`, so in a hypothesis that change makes the statement
+weaker; under `0 ≤ x`, `1 * x / (x + 1) ≤ 2` follows from `2 * x / (x + 1) ≤ 2`. Weaker mutants follow from
 the theorem itself, so they are skipped; changes that turn out equivalent are
 skipped too.
 
@@ -117,9 +119,12 @@ which are the most common, don't crowd out the rest.
 3. Small values for up to 4 variables (at most 600 combinations): ℕ 0–8,
    ℤ −4–4, `Bool`, `True`/`False` for a `Prop`, a few short lists of
    naturals, `Option ℕ`, pairs of naturals, constant functions, and
-   `· == 0`, `· != 0`, `id`, `· + 1` on ℕ. A counterexample is one where
-   every hypothesis is decided true and the conclusion false by `decide`, so
-   it is kernel-checked.
+   `· == 0`, `· != 0`, `id`, `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2,
+   4, −2, 3, −1/2 (at most 150 combinations, spread evenly over the
+   variables), and `id`, `· + 1`, `2 * ·`, `-·` for functions ℝ → ℝ. A
+   counterexample is one where every hypothesis is shown true and the
+   conclusion false by `decide`, or by `norm_num` when a variable is real or
+   rational, so it is kernel-checked.
 4. Automation on the negation: `decide`, `simp`, `norm_num`, `grind`,
    `simp_all`.
 5. Random testing with Plausible, for mutants still undecided, when the
@@ -143,6 +148,10 @@ variables, instance binders, a section variable, a namespace, `set_option …
 in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis),
 and checks each verdict and hypothesis reading. Core Lean only: it runs on a
 small machine. Currently 14/14.
+
+`bench/RealsToy.lean` holds five theorems over ℝ with their expected
+verdicts in the docstrings. It needs Mathlib, so it runs on a VM
+(`bench/reals.sh`); all five come out as expected.
 
 ## Results
 
@@ -210,8 +219,48 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
 
-The Goedel and PutnamBench numbers below were measured with the earlier
-version (before these changes); they have not been re-run.
+### Real numbers (2026-12-14)
+
+Plausible doesn't test ℝ and `decide` can't evaluate it, so most mutants of
+real-valued statements stayed undecided. Two changes:
+
+- small rational values for ℝ and ℚ variables, evaluated by `norm_num`
+  (kernel-checked);
+- a changed atom is compared with the original under the hypotheses that
+  come before it, not over all values of the variables.
+
+Same 8 Goedel and 6 PutnamBench files, same VM type, both re-run
+(`bench/goedel.sh`, `bench/putnam.sh`):
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| mutants judged | 284 | 290 | 183 | 168 |
+| refuted at small values | 27 | 62 | 34 | 46 |
+| undecided | 234 (82%) | 210 (72%) | 143 (78%) | 116 (69%) |
+| weaker mutants skipped | 57 | 76 | 37 | 69 |
+| hypotheses shown needed | 4 / 38 | 8 / 38 | 0 / 22 | 3 / 22 |
+| verdicts | 1 REVIEW, 3 SLACK | 3 SLACK | all OK | all OK |
+| run time | 31 min | 30.5 min | 5.5 min | 5 min |
+
+- The `sqrt_ge_rational` false REVIEW is gone: under `0 ≤ x` and `0 < k`,
+  `1 * k * x / (x + k ^ 2) ≤ √x` now counts as weaker than the theorem and
+  is skipped. Its hypothesis `0 ≤ x` is now shown needed: at `x = −1,
+  k = 1/2` the left side is 4/3 and `√(−1) = 0`.
+- The 3 real SLACK findings (`problem_414270`) are unchanged. The 4 proved
+  mutants of `putnam_1962_a6` are still there (all OK, as before).
+- Over both sets, undecided mutants go from 80% to 71% (326 of 458). More
+  mutants are recognized as weaker, so fewer are judged at all.
+- The 3 Plausible counterexamples on Goedel are now found earlier, at small
+  values, and kernel-checked.
+- Hypotheses over ℝ now shown needed include `a + b + c = 3` in
+  `rational_ineq` (false without it at `a = b = c = 0`) and `0 ≤ b`, `b ≤ a`
+  in `putnam_1962_b5_geom_trap_scaled` (at `p = 3, a = 0, b = −1` and
+  `p = 3, a = −1, b = 0`).
+- In this run's JSON, small-value counterexamples found by `norm_num` are
+  labelled `decide`; that label is fixed in the code.
+
+The sections below describe the earlier runs, before the red-team changes
+and this one; their numbers are those of that version.
 
 ### Goedel-Prover-V3 (milestone 1, 2026-12-14)
 
@@ -241,8 +290,8 @@ helper lemmas. No LLM calls.
   - **REVIEW, false positive:** `sqrt_ge_rational`
     (`0 ≤ x → 0 < k → 2 * k * x / (x + k ^ 2) ≤ √x`) still holds with `1 * k`.
     Under the hypotheses that change makes the statement weaker, but the
-    direction check compares the two atoms without the hypotheses and
-    can't tell.
+    direction check compared the two atoms without the hypotheses and
+    couldn't tell (fixed since, see above).
 - **Hypothesis map:** of 38 top-level hypotheses, 4 are shown needed (each
   with a `decide` counterexample), none is shown unneeded, 31 are unknown and
   3 can't be dropped on their own.
@@ -300,11 +349,11 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Compare atoms under the theorem's hypotheses when the comparison without
-  them is inconclusive (that would fix the `sqrt_ge_rational` false positive).
-- Refute statements about ℝ/ℚ by trying small rational values with
-  `norm_num`, since Plausible doesn't test reals. Undecided mutants are the
-  main gap.
+- Undecided mutants are still the main gap (71%). Most of the rest are
+  about finite sets, permutations, sums over ranges, or real statements whose
+  hypotheses no small rational satisfies (`x ^ 5 + 31 = y ^ 2`). Small
+  values for `Finset ℕ` and for `Fin n`-indexed families are the next
+  candidates.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.

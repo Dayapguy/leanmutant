@@ -24,7 +24,7 @@ EXPECTED = {
     "term_mode": ("SLACK", {"hp": "needed", "hq": "not needed"}),
     "exists_square": ("OK", {}),
     "inst_binders": ("SLACK", {"h": "not needed"}),
-    "with_variable": ("REVIEW", {"h": "needed"}),
+    "with_variable": ("SLACK", {"h": "needed"}),
     "Foo.in_namespace": ("OK", {"h": "needed"}),
     "with_option": ("OK", {"h": "needed"}),
     "take_length_le": ("OK", {}),
