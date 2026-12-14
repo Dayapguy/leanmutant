@@ -44,3 +44,11 @@ end Foo
 set_option maxHeartbeats 400000 in
 /-- Behind `set_option … in`. -/
 theorem with_option (a : Nat) (h : a = 3) : a * a = 9 := by subst h; rfl
+
+/-- Lists: the stronger `length = i` is false at `xs = [], i = 1`; tight otherwise. -/
+theorem take_length_le (xs : List Nat) (i : Nat) : (xs.take i).length ≤ i := by
+  rw [List.length_take]; exact Nat.min_le_left _ _
+
+/-- Booleans, with an unnamed hypothesis: the conclusion could be `&&`. -/
+theorem bool_and_or (a b : Bool) : (a && b) = true → (a || b) = true := by
+  cases a <;> cases b <;> simp

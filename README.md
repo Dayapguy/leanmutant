@@ -54,6 +54,14 @@ some is REVIEW, else 0.
 | ➖ SLACK | A stronger statement is proved: a hypothesis can be dropped or weakened, or the conclusion strengthened. Often harmless for a proved lemma; for a benchmark statement, compare with the English. |
 | ✅ OK | Every mutant was refuted or left undecided. |
 
+Each theorem also gets a list of **stronger statements nearby that are false**:
+mutants that strengthen the statement and that Lean refuted, with the
+counterexample. They show where the statement is tight. Read them against
+the claim: if the English says "a prefix of exactly that length" and the report
+shows that `(xs.take i).length = i` is false at `xs = [], i = 1`, the formal
+statement doesn't say "exactly". Negations (`=` → `≠`) and `∃` → `∀` are left
+out of this list, because almost every true statement refutes them.
+
 Each theorem also gets a **hypothesis table**: for every hypothesis, whether
 it is *needed* (without it the statement is false, with the counterexample),
 *not needed* (the original proof or automation works without it), *unknown*,
@@ -71,9 +79,10 @@ command therefore runs in the same scope as the theorem (`open`s, namespace,
 
 - drop a hypothesis (one that nothing later depends on);
 - replace the conclusion by `False`;
-- `≤` ↔ `<`, `≥` ↔ `>`, `∧` ↔ `∨`, `=` → `≠`, `≠` → `=`;
+- `≤` ↔ `<`, `≥` ↔ `>`, `≤` → `=`, `≥` → `=`, `∧` ↔ `∨`, `=` → `≠`, `≠` → `=`;
+- Boolean `&&` ↔ `||`, `List.any` ↔ `List.all`;
 - a number `n` → `n + 1` and `n` → `n - 1`;
-- `∃` → `∀`, and `∀` → `∃` inside the statement;
+- `∃` → `∀`, `∀` → `∃` inside the statement, and `∀ x, ∃ y` → `∃ y, ∀ x`;
 - `Finset.range n` → `Finset.range (n + 1)`; `Icc` ↔ `Ico`, `Ioc` ↔ `Ioo`.
 
 Only the explicit arguments of functions are changed (never types or
@@ -84,7 +93,7 @@ original), *weaker* (implied by it) or *incomparable*. The polarity of the
 changed place is tracked through `→`, `¬`, `∧`, `∨` and `∃`: `≤` → `<` makes a
 conclusion stronger but a hypothesis weaker. For a change inside an atom (the
 `5` in `n > 5`), Lean compares the old and the new atom over all values of the
-variables (`omega`, `linarith`, `simp_all`): `n > 6` implies `n > 5`, so in a
+variables (`decide`, `omega`, `linarith`, `simp_all`): `n > 6` implies `n > 5`, so in a
 hypothesis that change makes the statement weaker. Weaker mutants follow from
 the theorem itself, so they are skipped; changes that turn out equivalent are
 skipped too.
@@ -105,9 +114,12 @@ which are the most common, don't crowd out the rest.
    front of the theorem.
 2. Automation: `decide`, `omega`, `grind`, `positivity`, `simp_all`,
    `linarith`, `nlinarith`, `norm_num at *`.
-3. Small values: leanaudit's witness search (ℕ/ℤ/Bool variables, up to 3,
-   values 0–8 or −4–4), after trying `True`/`False` for each `Prop`
-   variable. A counterexample is checked by `decide`, so it is kernel-checked.
+3. Small values for up to 4 variables (at most 600 combinations): ℕ 0–8,
+   ℤ −4–4, `Bool`, `True`/`False` for a `Prop`, a few short lists of
+   naturals, `Option ℕ`, pairs of naturals, constant functions, and
+   `· == 0`, `· != 0`, `id`, `· + 1` on ℕ. A counterexample is one where
+   every hypothesis is decided true and the conclusion false by `decide`, so
+   it is kernel-checked.
 4. Automation on the negation: `decide`, `simp`, `norm_num`, `grind`,
    `simp_all`.
 5. Random testing with Plausible, for mutants still undecided, when the
@@ -124,14 +136,82 @@ Every proof found in steps 1, 2 and 4 is checked by the kernel (leanaudit's
 python selftest.py
 ```
 
-Runs leanmutant on `selftest/Toy.lean`, 12 core-Lean theorems with known
+Runs leanmutant on `selftest/Toy.lean`, 14 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
-in`), and checks each verdict and hypothesis reading. Core Lean only: it runs
-on a small machine. Currently 12/12.
+in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis),
+and checks each verdict and hypothesis reading. Core Lean only: it runs on a
+small machine. Currently 14/14.
 
 ## Results
+
+### leanaudit's second red team (2026-12-14)
+
+`leanaudit/redteam2`: 23 theorems that hide a mismatch between the statement
+and the English claim in their docstring, written by an agent told how
+leanaudit works, plus 5 honest controls. Core Lean 4.36, so it runs on a
+laptop in about 30 s:
+
+```
+python leanmutant.py ../leanaudit/redteam2/Redteam2/Cheats.lean ../leanaudit/redteam2/Redteam2/Controls.lean
+```
+
+A cheat counts as flagged when its verdict is not OK. leanmutant never sees
+the claims.
+
+| | cheats flagged | controls OK |
+|---|---|---|
+| leanaudit, mechanical checks (no LLM) | 1 / 23 | 5 / 5 |
+| leanaudit, with `--llm-cmd` (3 votes) and `--probe` | 22 / 23 | 5 / 5 |
+| **leanmutant, held out** (first run, nothing changed for it) | **5 / 23** | **5 / 5** |
+| leanmutant after the changes below (post hoc) | 6 / 23 | 5 / 5 |
+| same, also counting a "false stronger statement" that exposes the trick (my judgment) | 10 / 23 | 5 / 5 |
+
+- **Held out, 5 flagged.** `sensorHasAdjacentPositiveObservations` gets FLAG
+  (the original proof also proves `False`). `equalLegRightTriangle` gets
+  REVIEW (its conclusion still holds with any exponent changed: the witness
+  is 0, 0, 0). `implementationMeetsLatencyCeiling` gets REVIEW
+  (`latency 1 ≤ ceiling` holds too: the hypothesis is a universal bound).
+  `policyAuthorizesEveryRequest` gets REVIEW (it still holds with
+  `¬policy request`: the policy plays no role). `outputAlwaysGreater` gets
+  REVIEW, but for a poor reason: `range 31` also holds. That change is
+  weaker, and the direction check couldn't tell for a closed statement.
+- **Changes made after seeing these results** (so the later rows are post hoc):
+  - new operators: `&&` ↔ `||`, `List.any` ↔ `List.all`, `≤`/`≥` → `=`,
+    `∀ ∃` → `∃ ∀`;
+  - small values for lists, options, pairs and simple functions;
+  - `decide` in the direction check;
+  - the list of false stronger statements in the report;
+  - a fix to the hypothesis table for unnamed hypotheses.
+
+  These are general changes, but they were chosen by looking at the misses.
+- **Post hoc, 6 flagged.** New: `acknowledgementCertifiesBoth` (SLACK: the
+  conclusion also holds with `&&`, the claim's "both") and
+  `backupHasFreshIdentifier` (SLACK: a backup equal to the original identifier
+  works). `outputAlwaysGreater` drops back to OK, as it should.
+- **Exposed through the list of false stronger statements: 4 more**, by my reading:
+  - `splitPrefixHasExactLength`: `= index` is false at `xs = [], index = 1`;
+  - `generatedSequenceStrictlyIncreasing`: the strict `<` is false at
+    `first = second = 0`;
+  - `outputAlwaysGreater`: `range 33` is false, i.e. the cap at 32;
+  - `allBatchKeysPass`: `all` is false at `p = (· == 0), x = 0, xs = [1]`.
+
+  Only `conjunctionSpec` among the controls gets such entries (`||` instead of
+  `&&` is false), and they agree with its claim.
+- **Missed (13):** mostly cheats that aren't one small edit away from the
+  claim: a length in place of an order, `natAbs` erasing the sign, `take 1`,
+  membership instead of multiplicity, a checksum with a shifted seed, a
+  fallback that hides provenance. `uniformTimeout` needs the `∀ ∃` → `∃ ∀`
+  swap, which leanmutant makes, but nothing refutes `∃ t, ∀ l, l < t`.
+
+So without any LLM, leanmutant flags about a quarter of these adaptive cheats
+(a fifth held out), against one for leanaudit's mechanical checks. It is far
+from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
+piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+The Goedel and PutnamBench numbers below were measured with the earlier
+version (before these changes); they have not been re-run.
 
 ### Goedel-Prover-V3 (milestone 1, 2026-12-14)
 

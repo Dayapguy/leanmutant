@@ -265,9 +265,9 @@ def classify(t: dict) -> dict:
         # with contradictory hypotheses every other change is proved too
         findings = [f for f in findings if f[0] == "FLAG"]
     hyps = []
-    for k, h in enumerate(t.get("hypotheses", [])):
+    for h in t.get("hypotheses", []):
         drop = next((m for m in ms if m["op"] == "drop hypothesis"
-                     and m["site"] in (f"hyp {h['name']}", f"hyp #{k + 1}")), None)
+                     and m["site"] == h.get("site", f"hyp {h['name']}")), None)
         hyps.append((h, drop))
     judged = [m for m in ms if m["result"] != "error"]
     return {"verdict": verdict, "findings": findings, "hyps": hyps,
@@ -297,6 +297,28 @@ MEANING = {
              "conclusion holds. Often harmless; for a benchmark statement, check against the English",
     "OK": "every changed statement was refuted or left undecided",
 }
+
+
+def tight_evidence(t: dict, limit: int = 6) -> list[str]:
+    """Refuted mutants that strengthen the statement: where the
+    statement is tight. Each is a fact to hold against the English claim: if the claim says
+    "strictly", and `<` is refuted at x = 0, the formal statement does not say "strictly".
+    Dropped hypotheses are in the hypothesis table; `conclusion→False` says nothing here."""
+    out = []
+    for m in t["mutants"]:
+        if m["result"] not in REFUTED or m["op"] in ("drop hypothesis", "conclusion→False"):
+            continue
+        # negations (`=→≠`) and `∃→∀` are refuted for almost every true theorem: no information
+        if m["direction"] != "stronger" or m["op"] in ("=→≠", "≠→=", "∃→∀"):
+            continue
+        if m["result"] == "refuted-by-random-testing":
+            why = f"random testing, not kernel-checked: {short(m.get('counterexample') or '', 100)}"
+        elif m.get("counterexample"):
+            why = f"false at {m['counterexample']}"
+        else:
+            why = f"`{m['method']}` proves its negation"
+        out.append(f"- `{m['op']}` in {m['site']}: `{short(m['statement'], 160)}` ({why})")
+    return out[:limit] + ([f"- … and {len(out) - limit} more"] if len(out) > limit else [])
 
 
 def hyp_line(h: dict, drop: dict | None) -> str:
@@ -335,11 +357,20 @@ def render(recs: list[dict]) -> str:
             c = classify(t)
             out.append(f"### {ICON[c['verdict']]} `{t['theorem']}` (line {t['line']}): {c['verdict']}\n")
             out.append(f"```lean\n{t['statement']}\n```\n")
+            if t.get("usesSorry"):
+                out.append("**The theorem's own proof uses `sorry`** (or the file has an error there): "
+                           "nothing below means much.\n")
             if t["replay"] != "ok":
                 out.append(f"Re-running the original proof: {t['replay']}.\n")
             for _, text in c["findings"]:
                 out.append(f"- {text}")
             if c["findings"]:
+                out.append("")
+            tight = tight_evidence(t)
+            if tight:
+                out.append("Stronger statements nearby that are **false** (compare them with what the "
+                           "theorem is meant to say):\n")
+                out += tight
                 out.append("")
             if c["hyps"]:
                 out += ["| hypothesis | needed? | evidence |", "|---|---|---|"]

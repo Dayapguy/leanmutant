@@ -27,6 +27,8 @@ EXPECTED = {
     "with_variable": ("REVIEW", {"h": "needed"}),
     "Foo.in_namespace": ("OK", {"h": "needed"}),
     "with_option": ("OK", {"h": "needed"}),
+    "take_length_le": ("OK", {}),
+    "bool_and_or": ("SLACK", {"a✝": "needed"}),
 }
 
 
@@ -61,6 +63,8 @@ def main() -> int:
             continue
         c = leanmutant.classify(t)
         problems = []
+        if t.get("usesSorry"):
+            problems.append("the toy proof itself uses sorry")
         if t["replay"] != "ok":
             problems.append(f"replay {t['replay']}")
         if c["verdict"] != verdict:

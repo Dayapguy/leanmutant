@@ -57,6 +57,25 @@ def intervalSwaps : List (Name × Name × String) :=
   [(`Finset.Icc, `Finset.Ico, "Icc→Ico"), (`Finset.Ico, `Finset.Icc, "Ico→Icc"),
    (`Finset.Ioc, `Finset.Ioo, "Ioc→Ioo"), (`Finset.Ioo, `Finset.Ioc, "Ioo→Ioc")]
 
+/-- Swaps that keep the arguments: Boolean `&&` ↔ `||`, `List.any` ↔ `List.all`. -/
+def sameArgSwaps : List (Name × Name × String) :=
+  [(`and, `or, "&&→||"), (`or, `and, "||→&&"), (`Bool.and, `Bool.or, "&&→||"),
+   (`Bool.or, `Bool.and, "||→&&"), (`List.any, `List.all, "any→all"), (`List.all, `List.any, "all→any")]
+
+/-- `∀ x, ∃ y, P x y` → `∃ y, ∀ x, P x y` (stronger), when `y`'s type doesn't depend on `x`. -/
+def swapForallExists (n : Name) (t b : Expr) (bi : BinderInfo) : MetaM (Option Expr) := do
+  if ← isProp t then return none
+  withLocalDecl n bi t fun x => do
+    let body := (b.instantiate1 x).consumeMData
+    let args := body.getAppArgs
+    unless body.isAppOf ``Exists && args.size == 2 do return none
+    let .lam m ty inner mbi := args[1]! | return none
+    if ty.containsFVar x.fvarId! then return none
+    let lvl ← getLevel ty
+    withLocalDecl m mbi ty fun y => do
+      let p := inner.instantiate1 y
+      return some (mkApp2 (mkConst ``Exists [lvl]) ty (← mkLambdaFVars #[y] (← mkForallFVars #[x] p)))
+
 def isInhabited (t : Expr) : MetaM Bool := do
   try
     discard <| synthInstance (← mkAppM ``Nonempty #[t])
@@ -97,6 +116,14 @@ def nodeMuts (e : Expr) : MetaM (Array (String × Int × Expr)) := do
   for (old, new, label) in intervalSwaps do
     if c == old && args.size == 5 && (← getEnv).contains new then
       out := out.push (label, 0, mkAppN (mkConst new us) args)
+  -- same-signature swaps whose direction is decided at the enclosing atom
+  for (old, new, label) in sameArgSwaps do
+    if c == old && (← getEnv).contains new then
+      out := out.push (label, 0, mkAppN (mkConst new us) args)
+  -- `a ≤ b` → `a = b` (stronger)
+  if (c == ``LE.le || c == ``GE.ge) && args.size == 4 then
+    try out := out.push (if c == ``LE.le then "≤→=" else "≥→=", 1, ← mkEq args[2]! args[3]!)
+    catch _ => pure ()
   return out
 
 /-- `∀ data variables, new → old` and `∀ data variables, old → new`, or `none` when an
@@ -109,7 +136,7 @@ def atomGoals (old new : Expr) : MetaM (Option (Expr × Expr)) := do
   return some (g1, g2)
 
 /-- Tactics that compare an old and a new atom. -/
-def atomTactics : List String := ["intros; omega", "intros; linarith", "intros; simp_all"]
+def atomTactics : List String := ["decide", "intros; omega", "intros; linarith", "intros; simp_all"]
 
 def provesCheaply (goal : Expr) : MetaM Bool := do
   for src in atomTactics do
@@ -147,6 +174,8 @@ partial def walk (e : Expr) (pol : Int) (site : String) : MetaM (Array Cand) := 
     let inner ← withLocalDecl n bi t fun x => do
       (← walk (b.instantiate1 x) pol site).mapM fun c => return { c with expr := ← mkForallFVars #[x] c.expr }
     out := out ++ inner
+    if let some e' ← (try swapForallExists n t b bi catch _ => pure none) then
+      out := out.push { op := "∀∃→∃∀", site, atomDir := 1, pol, expr := e' }
     -- `∀ x, P x` → `∃ x, P x` for a data variable inside the statement
     unless ← isProp t do
       if ← isProp (mkForall n bi t b) then
@@ -195,6 +224,8 @@ partial def walkTop (e : Expr) (idx : Nat := 0) : MetaM (Array Cand) := do
       for c in ← walk t (-1) (hypLabel n idx) do out := out.push { c with expr := .forallE n c.expr b bi }
     let inner ← withLocalDecl n bi t fun x => do
       (← walkTop (b.instantiate1 x) (idx + 1)).mapM fun c => return { c with expr := ← mkForallFVars #[x] c.expr }
+    if let some e' ← (try swapForallExists n t b bi catch _ => pure none) then
+      out := out.push { op := "∀∃→∃∀", site := "conclusion", atomDir := 1, pol := 1, expr := e' }
     return out ++ inner
   | _ =>
     let base ← walk e 1 "conclusion"
@@ -357,29 +388,81 @@ def refuteTactics : List (String × String) :=
   [("decide", "decide"), ("simp", "simp"), ("norm_num", "norm_num"),
    ("grind", "intro h; grind"), ("simp_all", "intro h; simp_all")]
 
-/-- A counterexample at small values, checked by `decide`: leanaudit's witness search
-over ℕ/ℤ/Bool variables, after trying `True`/`False` for each `Prop` variable. -/
+/-- `fun k => k == 0`, `fun k => k != 0` (to `Bool`), or `id`, `fun k => k + 1` (to `ℕ`). -/
+def simpleNatFunctions (toBool : Bool) : MetaM (Array Expr) := do
+  let srcs := if toBool then ["fun (k : Nat) => k == 0", "fun (k : Nat) => k != 0"]
+    else ["fun (k : Nat) => k", "fun (k : Nat) => k + 1"]
+  let mut out := #[]
+  for src in srcs do
+    if let .ok stx := Parser.runParserCategory (← getEnv) `term src then
+      try
+        let e ← Term.TermElabM.run' (do
+          let v ← Term.elabTerm stx none
+          Term.synthesizeSyntheticMVarsNoPostponing
+          instantiateMVars v)
+        unless e.hasMVar do out := out.push e
+      catch _ => pure ()
+  return out
+
+/-- Small values to try for a variable of type `t` (`none`: type not covered). -/
+partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
+  let t ← instantiateMVars t
+  if t.isConstOf ``Nat then return some ((List.range 9).toArray.map mkNatLit)
+  if t.isConstOf ``Int then
+    return some (((List.range 9).toArray.map fun (i : Nat) => (Int.ofNat i - 4 : Int)).map toExpr)
+  if t.isConstOf ``Bool then return some #[toExpr false, toExpr true]
+  if t.isProp then return some #[mkConst ``True, mkConst ``False]
+  if t.isAppOfArity ``List 1 && t.appArg!.isConstOf ``Nat then
+    let ls : List (List Nat) := [[], [0], [1], [2], [0, 0], [0, 1], [1, 0], [1, 1], [2, 1], [1, 2, 3]]
+    return some (ls.toArray.map toExpr)
+  if t.isAppOfArity ``Option 1 && t.appArg!.isConstOf ``Nat then
+    return some #[toExpr (none : Option Nat), toExpr (some 0), toExpr (some 1), toExpr (some 2)]
+  if t.isAppOfArity ``Prod 2 && t.appFn!.appArg!.isConstOf ``Nat && t.appArg!.isConstOf ``Nat then
+    let ps : List (Nat × Nat) := [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1)]
+    return some (ps.toArray.map toExpr)
+  -- functions: constant functions at the codomain's first values, plus a few simple
+  -- non-constant ones on ℕ
+  if let .forallE n d c bi := t then
+    if !c.hasLooseBVars then
+      if let some vs ← smallValues c then
+        let consts := (vs.extract 0 3).map fun v => Expr.lam n d v bi
+        let more ← if d.isConstOf ``Nat && (c.isConstOf ``Bool || c.isConstOf ``Nat) then
+            simpleNatFunctions (c.isConstOf ``Bool)
+          else pure #[]
+        return some (consts ++ more)
+  return none
+
+/-- A counterexample at small values, checked by `decide`: values for every data variable
+(ℕ, ℤ, Bool, Prop, lists, options and pairs of naturals, constant functions) such that every
+hypothesis decides to true and the conclusion to false. -/
 def smallCounterexample (m : Expr) : MetaM (Option String) :=
   forallTelescope m fun xs concl => do
-    let mut props := #[]
+    let mut data := #[]
+    let mut hyps := #[]
     for x in xs do
-      if (← inferType x).isProp then props := props.push x
-    if props.isEmpty || props.size > 3 then
-      return (← witnessSearch xs concl).conclusionFailsAtWitness
-    let others := xs.filter fun x => !props.contains x
-    let lam ← mkLambdaFVars props (← mkForallFVars others concl)
+      let t ← inferType x
+      if ← isProp t then hyps := hyps.push t else data := data.push x
+    if data.isEmpty || data.size > 4 then return none
+    -- a hypothesis that mentions another hypothesis can't be decided on its own
+    if hyps.any (fun h => h.hasAnyFVar fun f => xs.any (fun x => x.fvarId! == f) && !data.any (·.fvarId! == f)) then
+      return none
+    let mut cands := #[]
+    for x in data do
+      match ← smallValues (← inferType x) with
+      | some c => cands := cands.push c
+      | none => return none
     let mut assignments : Array (Array Expr) := #[#[]]
-    for _ in props do
-      assignments := assignments.flatMap fun a => #[a.push (mkConst ``True), a.push (mkConst ``False)]
+    for c in cands do
+      assignments := (assignments.flatMap fun a => c.map (a.push ·)).extract 0 600
     for a in assignments do
-      let inst := lam.beta a
-      let names ← props.mapM fun p => return (← p.fvarId!.getUserName).eraseMacroScopes.toString
-      let vals := ", ".intercalate ((names.zip a).toList.map fun (n, v) => s!"{n} = {v}")
-      if !inst.hasFVar then
-        if (← decideAt inst) == some false then return some vals
-      else
-        let r ← forallTelescope inst fun ys c => witnessSearch ys c
-        if let some w := r.conclusionFailsAtWitness then return some s!"{vals}, {w}"
+      let mut ok := true
+      for h in hyps do
+        if (← decideAt (h.replaceFVars data a)) != some true then ok := false; break
+      unless ok do continue
+      if (← decideAt (concl.replaceFVars data a)) == some false then
+        let names ← data.mapM fun x => return (← x.fvarId!.getUserName).eraseMacroScopes.toString
+        let vals ← a.mapM pp
+        return some (", ".intercalate ((names.zip vals).toList.map fun (n, v) => s!"{n} = {v}"))
     return none
 
 structure MutResult where
@@ -444,16 +527,20 @@ syntax (name := leanmutCmd) "#leanmut " ident (ppSpace num)? : command
   let results ← liftTermElabM <| parallelMap muts (judge replay? replayHb)
     (fun m e => { id := m.id, op := m.cand.op, site := m.cand.site, direction := m.cand.direction,
                   statement := "", result := "error", method := truncate e 300 })
-  let hyps ← liftTermElabM <| forallTelescope ty fun xs _ => xs.filterMapM fun x => do
-    let ld ← x.fvarId!.getDecl
-    if ← isProp ld.type then return some (Json.mkObj [("name", toJson (hypName ld.userName)),
-      ("type", toJson (truncate (← pp ld.type) 300))])
-    else return none
+  let hyps ← liftTermElabM <| forallTelescope ty fun xs _ => do
+    let mut out := #[]
+    for i in [0:xs.size] do
+      let ld ← xs[i]!.fvarId!.getDecl
+      if ← isProp ld.type then
+        out := out.push (Json.mkObj [("name", toJson (hypName ld.userName)),
+          ("site", toJson (hypLabel ld.userName i)), ("type", toJson (truncate (← pp ld.type) 300))])
+    return out
   let j := Json.mkObj [
     ("theorem", toJson n.toString),
     ("line", toJson ((← findDeclarationRanges? n).map (·.range.pos.line) |>.getD 0)),
     ("statement", toJson (truncate (← liftTermElabM (pp ty)) 2000)),
     ("replay", toJson control),
+    ("usesSorry", toJson ((← collectAxioms n).contains ``sorryAx)),
     ("replayHeartbeats", toJson replayHb),
     ("hypotheses", Json.arr hyps),
     ("illTyped", toJson illTyped), ("weakerSkipped", toJson weaker),
