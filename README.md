@@ -133,7 +133,63 @@ on a small machine. Currently 12/12.
 
 ## Results
 
-See "Goedel-Prover-V3 (milestone 1)" below.
+### Goedel-Prover-V3 (milestone 1, 2026-12-14)
+
+The 8 AI-written Mathlib files from leanpaper's bench that compile (the
+final `Main.lean` of Goedel-Prover-V3 agent attempts, rebuilt with leanpaper's
+`bench/rebuild.py`), Lean/Mathlib v4.34, one Azure D4s_v3 VM
+(`bench/goedel.sh`, `--jobs 2`). 32 theorems, 6 distinct problems plus their
+helper lemmas. No LLM calls.
+
+- **Re-running the proof works:** the control passes on 31 of 32 theorems. The
+  other one (`fixed_pow`) is a pattern-matching proof, which the re-run doesn't
+  support.
+- **284 mutants:** 9 proved, 41 refuted (27 by `decide` at small values, 11 by
+  automation on the negation, 3 by Plausible), **234 undecided (82%)**. Most
+  of these statements are about reals, permutations and finite sets, which
+  the small-value search can't instantiate and Plausible can't test.
+- **Verdicts:** 0 FLAG, 1 REVIEW, 3 SLACK, 28 OK. Every finding was checked by hand:
+  - **SLACK, real:** `problem_414270`
+    (`¬∃ x y : ℕ, 0 < x ∧ 0 < y ∧ x ^ 5 + 31 = y ^ 2`, the same problem in 3
+    files). The original proof also proves the statement with `0 ≤ x`, and
+    with `0 ≤ y`: neither positivity condition is needed. The proof itself
+    starts `rintro ⟨x, y, _hx, _hy, heq⟩` and never uses them. leanaudit and
+    leanpaper's unused-hypothesis check both miss this, because the
+    conditions are inside `¬∃`, not hypotheses of the signature. For a proved
+    impossibility result this is harmless (the theorem is stronger than
+    stated).
+  - **REVIEW, false positive:** `sqrt_ge_rational`
+    (`0 ≤ x → 0 < k → 2 * k * x / (x + k ^ 2) ≤ √x`) still holds with `1 * k`.
+    Under the hypotheses that change makes the statement weaker, but the
+    direction check compares the two atoms without the hypotheses and
+    can't tell.
+- **Hypothesis map:** of 38 top-level hypotheses, 4 are shown needed (each
+  with a `decide` counterexample), none is shown unneeded, 31 are unknown and
+  3 can't be dropped on their own.
+- **Compared with leanaudit** on the same files (3 REVIEW, from leanpaper's
+  README): two helper lemmas assume `x ^ 5 + 31 = y ^ 2`, which has no
+  solutions, and one statement depends on `x / 0 = 0`. leanmutant flags
+  neither. Proving `False` from the first is the whole problem, so
+  `conclusion → False` stays undecided. It finds the `problem_414270` slack,
+  which leanaudit doesn't. The two tools see different things.
+- **Cost:** 31 min of run time plus about 20 min of setup on one D4s_v3
+  (the VM was deleted afterwards). Two theorems take most of the time
+  (`rational_ineq`, 23 min; `problem_548489`, 13 min), probably because a
+  re-run proof that fails on a mutant fails slowly (`nlinarith` running to its
+  heartbeat limit). This was not profiled.
+
+Raw output: `bench/out/` (gitignored; the Goedel data is CC-BY-SA-4.0).
+
+### Next steps
+
+- Compare atoms under the theorem's hypotheses when the comparison without
+  them is inconclusive (that would fix the `sqrt_ge_rational` false positive).
+- Refute statements about ℝ/ℚ by trying small rational values with
+  `norm_num`, since Plausible doesn't test reals. Undecided mutants are the
+  main gap.
+- Cap the time per theorem, and give failing re-runs less than the full
+  heartbeat budget.
+- Milestone 2: PutnamBench (the 6 solution files that build on v4.34).
 
 ## Limits
 
