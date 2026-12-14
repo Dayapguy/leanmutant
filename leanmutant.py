@@ -100,15 +100,27 @@ def theorems_in(text: str) -> list[tuple[str, int, int | None]]:
     return out
 
 
+# a line that starts a new command (PutnamBench puts `:`, `:=` and `by` in column 0, so
+# "the next unindented line" is not enough)
+COMMAND_START = re.compile(
+    r"^(?:/--|/-!|@\[|#|(?:theorem|lemma|def|example|end|namespace|section|open|noncomputable|"
+    r"private|protected|instance|abbrev|structure|class|inductive|set_option|variable|universe|"
+    r"attribute|macro|macro_rules|syntax|notation|infix|infixl|infixr|prefix|postfix|local|"
+    r"scoped|elab|mutual|opaque|axiom|deriving|initialize|irreducible_def|include|omit)\b)")
+
+
 def with_commands(text: str, cmds: dict[int, str]) -> str:
     """Insert `cmds[i]` after the declaration starting on line `i`: before the next line that
-    starts in column 0 (the next command or comment)."""
+    starts a command in column 0."""
     lines = text.splitlines()
     inserts: dict[int, list[str]] = {}
     for i, cmd in cmds.items():
         j = i + 1
-        while j < len(lines) and (not lines[j].strip() or lines[j][0] in " \t"):
+        while j < len(lines) and not COMMAND_START.match(lines[j]):
             j += 1
+        # don't swallow the comments and blank lines in front of the next command
+        while j > i + 1 and (not lines[j - 1].strip() or lines[j - 1].startswith("--")):
+            j -= 1
         inserts.setdefault(j, []).append(cmd)
     out = []
     for j, line in enumerate(lines + [""]):
