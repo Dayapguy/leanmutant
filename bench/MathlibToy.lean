@@ -50,3 +50,10 @@ refuted there. -/
 theorem mat_def (A : Matrix (Fin 2) (Fin 2) ℤ) (hA : ∀ i j, A i j = if i = j then 2 else 1) :
     A.det = 3 := by
   rw [Matrix.det_fin_two]; simp only [hA]; decide
+
+/-- REVIEW (`f 1 < f 4` follows too), `hf` needed (false at `f = 0` without it). `StrictMonoOn`
+is unfolded to `∀ a ∈ Set.Ici 1, ∀ b ∈ Set.Ici 1, a < b → f a < f b` and checked for
+`a, b < 10`: it holds there at `f = id`, so `conclusion → False` is refuted by a bounded check,
+labelled as not a proof. -/
+theorem mono_on (f : ℕ → ℕ) (hf : StrictMonoOn f (Set.Ici 1)) : f 1 < f 3 :=
+  hf (by simp) (by simp) (by norm_num)

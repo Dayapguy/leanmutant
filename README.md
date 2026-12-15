@@ -116,7 +116,7 @@ which are the most common, don't crowd out the rest.
    front of the theorem.
 2. Automation: `decide`, `omega`, `grind`, `positivity`, `simp_all`,
    `linarith`, `nlinarith`, `norm_num at *`.
-3. Small values for up to 4 variables (at most 600 combinations): ℕ 0–8,
+3. Small values for up to 6 variables (at most 600 combinations): ℕ 0–8,
    ℤ −4–4, `Bool`, `True`/`False` for a `Prop`, a few short lists of
    naturals, `Option ℕ`, constant functions, and `· == 0`, `· != 0`, `id`,
    `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2, 4, −2, 3, −1/2, and `id`, `· + 1`,
@@ -143,13 +143,24 @@ which are the most common, don't crowd out the rest.
    `Fin.sum_univ_succ`, `Matrix.det_fin_two`/`three` and the file's own
    definitions), so it is kernel-checked.
 
+   A hypothesis `∀ n : ℕ, …` that none of these settles (`∀ n, f n > 0` at
+   `f = id`) is checked for small `n` only, by `decide` on `∀ n < B, …`
+   (B = 20 for one ℕ quantifier, 10 for two, 6 for three, 4 beyond); the
+   head is unfolded first, so `StrictMonoOn f s` counts. Likewise `∃ n : ℕ`
+   is checked as `∃ n < 20`. A bounded `∀` found false, or a bounded `∃`
+   found true, is a real proof. The other way round it is not: a
+   counterexample that relies on a `∀` hypothesis checked only below B is
+   reported as `refuted-by-bounded-check`, and its hypothesis as "probably
+   needed".
+
    A conclusion `¬∃ x, p x ∧ q x` is tested as `∀ x, p x → ¬q x` (the two
    are equivalent), so `x` gets values too.
 
    When the search finds no counterexample, it records what it saw, and the
    report sorts each undecided mutant into one of three kinds: **held** (the
    conclusion was true at every tested point where the hypotheses hold),
-   **never met** (no tested point satisfies the hypotheses), or **untested**
+   **never met** (at every tested point some hypothesis is shown false), or
+   **untested**
    (the search could not evaluate it: too many variables, a type without
    small values, nothing `decide` or `norm_num` could settle). When
    `conclusion → False` is never met, the theorem gets a note: its
@@ -171,22 +182,23 @@ Every proof found in steps 1, 2 and 4 is checked by the kernel (leanaudit's
 python selftest.py
 ```
 
-Runs leanmutant on `selftest/Toy.lean`, 21 core-Lean theorems with known
+Runs leanmutant on `selftest/Toy.lean`, 22 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
 in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis, a
 type variable, a `Fin n` that depends on `n`, a function and a sum defined by
 a hypothesis, an instance on a variable, a hypothesis that only large values
-meet, a negated existential), and checks each verdict, hypothesis reading
-and, for some, which changes must be refuted and how undecided ones are
-sorted. Core Lean only: it runs on a small machine. Currently 21/21.
+meet, a negated existential, a `∀` hypothesis checked up to a bound), and
+checks each verdict, hypothesis reading and, for some, which changes must be
+refuted and how undecided ones are sorted. Core Lean only: it runs on a small
+machine. Currently 22/22.
 
-`bench/MathlibToy.lean` holds 10 toy theorems that need Mathlib (reals, ℕ
+`bench/MathlibToy.lean` holds 11 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
-matrix defined entry by entry), with the expected verdicts in their
-docstrings. It runs on a VM (`bench/mathlib-toy.sh`); all 10 come out as
-expected.
+matrix defined entry by entry, `StrictMonoOn`), with the expected verdicts in
+their docstrings. It runs on a VM (`bench/mathlib-toy.sh`); all 11 come out
+as expected.
 
 ## Results
 
@@ -254,6 +266,42 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
 
+### Bounded checks of `∀ n : ℕ` hypotheses (2026-12-15)
+
+Most untested mutants had a hypothesis the search couldn't evaluate. Two
+changes: a `∀`/`∃` over ℕ is checked up to a bound (see How it works; a
+counterexample that relies on a bounded `∀` is labelled as not a proof), and
+the search takes up to 6 variables instead of 4.
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| refuted at small values | 157 | 163 | 99 | 99 |
+| refuted by a bounded check | | 0 | | 0 |
+| undecided | 122 (42%) | **116 (40%)** | 64 (38%) | 64 (38%) |
+| — held at every tested point | 43 | 45 | 13 | 16 |
+| — hypotheses never met | 19 | 19 | 0 | 12 |
+| — untested | 60 | 52 | 51 | 36 |
+| hypotheses shown needed | 19 / 38 | 21 / 38 | 11 / 22 | 11 / 22 |
+| verdicts | 3 SLACK | 3 SLACK | all OK | all OK |
+| run time | 31.2 min | 31.6 min | 5.1 min | 5.5 min |
+
+- Over both sets, 180 of 458 mutants (39%) are undecided: 61 held, 31
+  never met, 88 untested.
+- The gain on Goedel comes from the variable cap, not the bounded check:
+  `fixed_pow` has 5 variables (`α ρ τ y k`) and was skipped before. Now 6
+  of its 8 mutants are refuted, and both of its hypotheses are shown needed
+  (without `hτ`: `α = Fin 3, ρ = finRotate 3, τ = swap 0 2, y = 1, k = 1`).
+- The bounded check refutes nothing on either set (it does on the toys).
+  What it changes is the sorting: `putnam_1963_a2`'s 20 mutants were all
+  untested; now 12 are "never met" and 3 "held". Its hypotheses
+  (`f n > 0` for all n, strictly increasing from 1, `f 2 = 2`,
+  multiplicative) hold only for functions equal to `id` from 1 on with
+  `f 0 > 0`, which isn't among the small functions. So here "never met"
+  means the search lacks the value, not that the theorem is vacuous.
+- Still untested: hypotheses that aren't a `∀` over ℕ and that `decide`
+  can't settle (`IsCycle`, `IsRelPrime`, sets of rationals, convexity), and
+  `problem_548489`'s conclusion.
+
 ### Sorting the undecided mutants (2026-12-15)
 
 The search now records what it saw when it finds no counterexample, and the
@@ -293,7 +341,9 @@ search.
   for true strengthenings that nothing proves.
 - **Untested:** mostly hypotheses the search can't settle at some points
   (`IsCycle`, `StrictMonoOn`, `∀ n` over ℕ, sets of rationals, convex
-  sets), plus `problem_548489` (more than 4 variables after unfolding).
+  sets), plus `problem_548489`, whose conclusion (circumradius over
+  inradius) `norm_num` can't evaluate at the triangles that meet the
+  hypotheses.
 - The first version of the sort called a mutant "never met" when some
   tested points failed a hypothesis and the rest were undecided. That
   mislabelled `perm_eq_one_or_of_isCycle` and `putnam_1963_a2`, whose
@@ -510,12 +560,13 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are still the main gap (41%). Of these, 30% held at
-  every tested point (likely true, so they need proving, not more values),
-  10% have hypotheses no small value meets, and 60% are untested, mostly
-  because a hypothesis (`IsCycle`, `StrictMonoOn`, a `∀` over ℕ) can't be
-  evaluated. Bounded checks of such hypotheses (`∀ n < 10`) would be the
-  next lever there.
+- Undecided mutants are still the main gap (39%). Of these, a third held
+  at every tested point (likely true, so they need proving, not more
+  values), a sixth have hypotheses no small value meets, and half are
+  untested, mostly because a hypothesis (`IsCycle`, `IsRelPrime`, a set of
+  rationals) can't be evaluated. Rewriting such predicates into decidable
+  forms (`IsRelPrime` into `Nat.Coprime`, `IsCycle` on `Fin k` by
+  enumeration) is a case-by-case job with smaller returns.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.

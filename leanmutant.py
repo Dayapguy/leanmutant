@@ -34,7 +34,8 @@ DECL = re.compile(r"^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|no
 HB_IN = re.compile(r"set_option\s+maxHeartbeats\s+(\d+)\s+in\s*$")
 
 PROVED = ("proved-by-original-proof", "proved-by-automation")
-REFUTED = ("refuted-by-decide", "refuted-by-automation", "refuted-by-random-testing")
+REFUTED = ("refuted-by-decide", "refuted-by-automation", "refuted-by-random-testing",
+           "refuted-by-bounded-check")
 
 
 def load_leanaudit(path: Path):
@@ -344,6 +345,8 @@ def tight_evidence(t: dict, limit: int = 6) -> list[str]:
             continue
         if m["result"] == "refuted-by-random-testing":
             why = f"random testing, not kernel-checked: {short(m.get('counterexample') or '', 100)}"
+        elif m["result"] == "refuted-by-bounded-check":
+            why = f"probably false at {m['counterexample']}: a `∀` hypothesis checked only for small n"
         elif m.get("counterexample"):
             why = f"false at {m['counterexample']}"
         else:
@@ -359,6 +362,8 @@ def hyp_line(h: dict, drop: dict | None) -> str:
     r = drop["result"]
     if r in REFUTED:
         ce = f" ({drop['counterexample']})" if drop.get("counterexample") else ""
+        if r == "refuted-by-bounded-check":
+            return f"| {name} | probably needed | {drop['method']}{ce} |"
         return f"| {name} | **needed** | without it the statement is false: {drop['method']}{ce} |"
     if r == "proved-by-original-proof":
         return f"| {name} | not needed | the original proof works without it |"

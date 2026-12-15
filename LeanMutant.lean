@@ -556,19 +556,64 @@ def normTactic (m : Expr) : MetaM (Option Syntax) := do
   let names := (base ++ locals).map toString
   parseTactic? s!"norm_num [{", ".intercalate names}]"
 
+/-- The bound for `k` bounded ℕ quantifiers: about 20 cases each way, at most ~1000 in all. -/
+def forallBound (k : Nat) : Nat :=
+  if k ≤ 1 then 20 else if k == 2 then 10 else if k == 3 then 6 else 4
+
+def natLt (a : Expr) (bnd : Nat) : Expr :=
+  mkApp4 (mkConst ``LT.lt [levelZero]) (mkConst ``Nat) (mkConst ``instLTNat) a (mkNatLit bnd)
+
+/-- `∀ n : ℕ, …` with every ℕ quantifier along the `∀` spine bounded (`∀ n, n < B → …`), so
+`decide` can check it. The head is unfolded up to 3 times first (`StrictMonoOn f s`). A false
+result is a real counterexample; a true one is not a proof. -/
+def boundedForall (p : Expr) : MetaM (Option (Expr × Nat)) := do
+  let mut e := p
+  for _ in [0:3] do
+    if e.isForall then break
+    let some e' ← (try unfoldDefinition? e catch _ => pure none) | return none
+    e := e'.headBeta
+  let rec count : Expr → Nat
+    | .forallE _ t b _ => (if t.isConstOf ``Nat then 1 else 0) + count b
+    | _ => 0
+  let k := count e
+  if k == 0 then return none
+  let bnd := forallBound k
+  let rec go : Expr → Expr
+    | .forallE n t b bi =>
+      if t.isConstOf ``Nat then
+        .forallE n t (.forallE `h (natLt (.bvar 0) bnd) ((go b).liftLooseBVars 0 1) .default) bi
+      else .forallE n t (go b) bi
+    | e => e
+  return some (go e, bnd)
+
+/-- `∃ n : ℕ, …` (nested too) with each `n` bounded, `∃ n, n < 20 ∧ …`. A true result is a
+witness, so a real proof; a false one is not. -/
+def boundedExists : Expr → Option Expr
+  | .app (.app (.const ``Exists us) t) (.lam n t' b bi) =>
+    if t.isConstOf ``Nat then
+      let b' := (boundedExists b).getD b
+      some (mkApp2 (.const ``Exists us) t (.lam n t' (mkAnd (natLt (.bvar 0) 20) b') bi))
+    else none
+  | _ => none
+
 /-- Truth value of a closed statement: `decide`, then (with `norm` given) `norm_num`
-on it and on its negation. Both are kernel-checked. The flag says `norm_num` decided. -/
-def evalAt (norm : Option Syntax) (p : Expr) : MetaM (Option Bool × Bool) := do
-  if let some b ← decideAt p then return (some b, false)
+on it and on its negation, all kernel-checked; last, a `∀` or `∃` over ℕ checked up to a
+bound. The level says what decided: 0 `decide` (or a bounded check that is a proof: a `∀`
+found false, an `∃` found true), 1 `norm_num`, 2 a bounded check that is not a proof. -/
+def evalAt (norm : Option Syntax) (p : Expr) : MetaM (Option Bool × Nat) := do
+  if let some b ← decideAt p then return (some b, 0)
+  if p.hasFVar || p.hasMVar then return (none, 0)
   -- a hypothesis that defined the value holds by construction (`∀ n, f n = 3 * n`)
-  if !p.hasFVar && !p.hasMVar then
-    if let some tac ← parseTactic? "(intros; rfl)" then
-      if ← closesBy p tac (tacticHeartbeats / 8) then return (some true, false)
-  let some tac := norm | return (none, false)
-  if p.hasFVar || p.hasMVar then return (none, false)
-  if ← closesBy p tac (tacticHeartbeats / 4) then return (some true, true)
-  if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return (some false, true)
-  return (none, false)
+  if let some tac ← parseTactic? "(intros; rfl)" then
+    if ← closesBy p tac (tacticHeartbeats / 8) then return (some true, 0)
+  if let some tac := norm then
+    if ← closesBy p tac (tacticHeartbeats / 4) then return (some true, 1)
+    if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return (some false, 1)
+  if let some (q, _) ← boundedForall p then
+    if let some b ← decideAt q then return (some b, if b then 2 else 0)
+  if let some q := boundedExists p then
+    if let some b ← decideAt q then return (some b, if b then 0 else 2)
+  return (none, 0)
 
 /-- What the small-value search saw when it found no counterexample. -/
 structure SearchStats where
@@ -617,7 +662,7 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
       if (← isProp t) && !(← isInst x) then hyps := hyps.push t else data := data.push x
     let free ← data.filterM fun x => return !(← isInst x)
     if free.isEmpty then return ← stop "no variables"
-    if free.size > 4 then return ← stop "more than 4 variables"
+    if free.size > 6 then return ← stop "more than 6 variables"
     -- a hypothesis that mentions another hypothesis can't be decided on its own
     if hyps.any (fun h => h.hasAnyFVar fun f => xs.any (fun x => x.fvarId! == f) && !data.any (·.fvarId! == f)) then
       return ← stop "a hypothesis about a hypothesis"
@@ -675,26 +720,31 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
       if tried ≥ 30 && decided == 0 then return (none, { st with stopped := "nothing decided" })
       st := { st with assignments := st.assignments + 1 }
       let mut ok := true
-      let mut usedNorm := false
+      let mut level := 0
       for h in hyps do
         tried := tried + 1
-        let (v, n) ← evalAt norm (h.replaceFVars data a)
+        let (v, l) ← evalAt norm (h.replaceFVars data a)
         if v.isSome then decided := decided + 1
-        usedNorm := usedNorm || n
-        if v == some false then st := { st with hypsFalse := st.hypsFalse + 1 }
+        level := max level l
+        -- a hypothesis only seen false by a bounded check is not shown false
+        if v == some false && l < 2 then st := { st with hypsFalse := st.hypsFalse + 1 }
         if v != some true then ok := false; break
       unless ok do continue
       st := { st with hypsMet := st.hypsMet + 1 }
       tried := tried + 1
-      let (v, n) ← evalAt norm (concl.replaceFVars data a)
+      let (v, l) ← evalAt norm (concl.replaceFVars data a)
       if v.isSome then decided := decided + 1
-      if v == some true then st := { st with held := st.held + 1 }
+      if v == some true && l < 2 then st := { st with held := st.held + 1 }
       if v == some false then
         let mut parts := #[]
         for (x, val) in data.zip a do
           unless ← isInst x do
             parts := parts.push s!"{(← x.fvarId!.getUserName).eraseMacroScopes} = {← pp val}"
-        return (some (", ".intercalate parts.toList, if usedNorm || n then "norm_num" else "decide"), st)
+        let how := match max level l with
+          | 0 => "decide"
+          | 1 => "norm_num"
+          | _ => "decide, with a `∀ n : ℕ` hypothesis checked only for small n (not a proof)"
+        return (some (", ".intercalate parts.toList, how), st)
     return (none, st)
 
 structure MutResult where
@@ -704,7 +754,7 @@ structure MutResult where
   direction : String
   statement : String
   /-- proved-by-original-proof | proved-by-automation |
-  refuted-by-decide | refuted-by-automation | unknown | error -/
+  refuted-by-decide | refuted-by-bounded-check | refuted-by-automation | unknown | error -/
   result : String
   method : String := ""
   counterexample : Option String := none
@@ -727,7 +777,8 @@ def judge (replay? : Option Replay) (replayHb : Nat) (m : Mutant) : TermElabM Mu
     return ← fin { base with result := "proved-by-automation", method := t }
   let (cex, stats) ← withBudget (smallCounterexample c.expr)
   if let some (at_, how) := cex then
-    return ← fin { base with result := "refuted-by-decide", method := how, counterexample := some at_ }
+    let result := if how.startsWith "decide, with" then "refuted-by-bounded-check" else "refuted-by-decide"
+    return ← fin { base with result, method := how, counterexample := some at_ }
   let base := { base with search := some stats }
   let refuted ← withBudget do
     for (name, src) in refuteTactics do

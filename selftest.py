@@ -39,12 +39,16 @@ EXPECTED = {
     "beyond_small": ("SLACK", {"h": "needed"}, [], {"conclusion→False": "never met"}),
     # 4 → 3 or 5 keeps it true (neither is a square): REVIEW
     "no_other_root": ("REVIEW", {}, ["≠→=", "∧→∨"]),
+    # `f 0 < f 3` follows from `hf` too (`grind` proves it): REVIEW
+    "strict_mono_step": ("REVIEW", {"hf": "needed"}, [], {"conclusion→False": "refuted-by-bounded-check"}),
 }
 
 
 def reading(drop: dict | None) -> str:
     if drop is None:
         return "not tested"
+    if drop["result"] == "refuted-by-bounded-check":
+        return "probably needed"
     if drop["result"] in leanmutant.REFUTED:
         return "needed"
     if drop["result"] in leanmutant.PROVED:
