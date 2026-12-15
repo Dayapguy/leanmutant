@@ -421,7 +421,7 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
   let t ← instantiateMVars t
   if t.isConstOf ``Nat then return some ((List.range 9).toArray.map mkNatLit)
   if t.isConstOf ``Int then
-    return some (((List.range 9).toArray.map fun (i : Nat) => (Int.ofNat i - 4 : Int)).map toExpr)
+    return some ((#[0, 1, -1, 2, -2, 3, -3, 4, -4] : Array Int).map toExpr)
   if t.isConstOf ``Bool then return some #[toExpr false, toExpr true]
   if isField t then
     let vs ← elabTerms fieldValueSrcs t
@@ -489,6 +489,10 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
             elabTerms ["fun x => x", "fun x => x + 1", "fun x => 2 * x", "fun x => -x"] t
           else pure #[]
         return some (consts ++ more)
+  -- a type defined as another one (`Matrix m n α := m → n → α`, `Set α := α → Prop`):
+  -- unfold the head definition once and try again
+  if let some t' ← (try unfoldDefinition? t catch _ => pure none) then
+    if t' != t then return ← smallValues t'
   return none
 
 /-- Has the `withBudget` around us run out? -/
@@ -497,10 +501,67 @@ def overBudget : MetaM Bool := do
   | some (.ofNat n) => return (← IO.getNumHeartbeats) ≥ n
   | _ => return false
 
+/-- The summands of `a + b + …`. -/
+partial def sumTerms (e : Expr) : Array Expr :=
+  if e.isAppOfArity ``HAdd.hAdd 6 then sumTerms e.appFn!.appArg! ++ sumTerms e.appArg! else #[e]
+
+/-- Values the hypotheses pin down: `x = e` (or `e = x`) gives `x := e`;
+`∀ ys, f ys = e` gives `f := fun ys => e`; `… + x + … = e` gives
+`x := e - (the other summands)`. These are only candidates: every hypothesis is
+still checked at the values built from them. -/
+def hypDefinitions (data hyps : Array Expr) : MetaM (Array (FVarId × Expr)) := do
+  let isData (e : Expr) : Bool := e.isFVar && data.contains e
+  let mut out := #[]
+  for h in hyps do
+    -- every variable the hypothesis can define; the search uses the first one whose
+    -- definition mentions only variables that already have values
+    let ds ← forallTelescope h fun ys body => do
+      let some (_, l, r) := body.eq? | return #[]
+      if !ys.isEmpty then
+        let f := l.getAppFn
+        if isData f && l.getAppArgs == ys && !r.containsFVar f.fvarId! then
+          return #[(f.fvarId!, ← mkLambdaFVars ys r)]
+        return #[]
+      let mut ds := #[]
+      for (l, r) in [(l, r), (r, l)] do
+        if isData l && !r.containsFVar l.fvarId! then ds := ds.push (l.fvarId!, r)
+      for (l, r) in [(l, r), (r, l)] do
+        let ts := sumTerms l
+        if ts.size < 2 then continue
+        for t in ts do
+          if isData t && !r.containsFVar t.fvarId!
+              && !(ts.any fun u => u != t && u.containsFVar t.fvarId!) && (ts.filter (· == t)).size == 1 then
+            let others := ts.filter (· != t)
+            try
+              let rest ← (others.extract 1 others.size).foldlM mkAdd others[0]!
+              ds := ds.push (t.fvarId!, ← mkSub r rest)
+            catch _ => pure ()
+      return ds
+    out := out ++ ds
+  return out
+
+/-- Lemmas `norm_num` gets when evaluating at small values (those that exist here),
+plus the definitions of the current file that the statement uses. -/
+def normTactic (m : Expr) : MetaM (Option Syntax) := do
+  let env ← getEnv
+  let base := [`Finset.sum_range_succ, `Finset.prod_range_succ, `Fin.sum_univ_succ,
+    `Fin.prod_univ_succ, `Matrix.det_fin_two, `Matrix.det_fin_three].filter env.contains
+  let locals := m.getUsedConstants.toList.filter fun c =>
+    (env.getModuleIdxFor? c).isNone && !isPrivateName c && !c.isInternal && !isMatcherCore env c &&
+      match env.find? c with
+      | some (.defnInfo _) => true
+      | _ => false
+  let names := (base ++ locals).map toString
+  parseTactic? s!"norm_num [{", ".intercalate names}]"
+
 /-- Truth value of a closed statement: `decide`, then (with `norm` given) `norm_num`
 on it and on its negation. Both are kernel-checked. The flag says `norm_num` decided. -/
 def evalAt (norm : Option Syntax) (p : Expr) : MetaM (Option Bool × Bool) := do
   if let some b ← decideAt p then return (some b, false)
+  -- a hypothesis that defined the value holds by construction (`∀ n, f n = 3 * n`)
+  if !p.hasFVar && !p.hasMVar then
+    if let some tac ← parseTactic? "(intros; rfl)" then
+      if ← closesBy p tac (tacticHeartbeats / 8) then return (some true, false)
   let some tac := norm | return (none, false)
   if p.hasFVar || p.hasMVar then return (none, false)
   if ← closesBy p tac (tacticHeartbeats / 4) then return (some true, true)
@@ -519,44 +580,57 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String)) := do
   forallTelescope m fun xs concl => do
     let mut data := #[]
     let mut hyps := #[]
+    let isInst (x : Expr) : MetaM Bool := return (← x.fvarId!.getDecl).binderInfo.isInstImplicit
+    -- instance arguments, even `Prop`-valued ones (`[NeZero n]`), get a value: an instance
     for x in xs do
       let t ← inferType x
-      if ← isProp t then hyps := hyps.push t else data := data.push x
-    let isInst (x : Expr) : MetaM Bool := return (← x.fvarId!.getDecl).binderInfo.isInstImplicit
+      if (← isProp t) && !(← isInst x) then hyps := hyps.push t else data := data.push x
     let free ← data.filterM fun x => return !(← isInst x)
     if free.isEmpty || free.size > 4 then return none
     -- a hypothesis that mentions another hypothesis can't be decided on its own
     if hyps.any (fun h => h.hasAnyFVar fun f => xs.any (fun x => x.fvarId! == f) && !data.any (·.fvarId! == f)) then
       return none
-    let norm ← parseTactic? "norm_num [Finset.sum_range_succ, Finset.prod_range_succ]"
-    -- with a real or rational variable keep the search small and balanced (as many
-    -- values per variable as fit in 150 assignments): each check may need `norm_num`
+    let norm ← normTactic m
+    -- with a real or rational variable fewer assignments: each check may need `norm_num`
     let fieldVar ← free.anyM fun x => return isField (← instantiateMVars (← inferType x))
-    let per := if fieldVar then (List.range 10).foldl (fun k i => if i ^ free.size ≤ 150 then i else k) 1
-      else 600
+    let cap := if fieldVar then 300 else 600
+    let defs ← hypDefinitions data hyps
+    -- each value carries its index in its list; assignments are tried smallest index
+    -- sum first, so every variable gets small values before any gets large ones
     let mut cache : Array (Expr × Array Expr) := #[]
-    let mut partials : Array (Array Expr) := #[#[]]
+    let mut partials : Array (Array Expr × Nat) := #[(#[], 0)]
     for x in data do
       let inst ← isInst x
       let mut next := #[]
-      for a in partials do
-        if next.size ≥ 600 then break
-        let t ← instantiateMVars ((← inferType x).replaceFVars (data.extract 0 a.size) a)
+      for (a, sum) in partials do
+        if next.size ≥ 20000 then break
+        let pre := data.extract 0 a.size
+        let t ← instantiateMVars ((← inferType x).replaceFVars pre a)
         if inst then
-          if let some i ← (try synthInstance? t catch _ => pure none) then next := next.push (a.push i)
+          -- an instance Lean can't find for a literal (`NeZero 3`) is often `⟨by decide⟩`
+          let i? ← match ← (try synthInstance? t catch _ => pure none) with
+            | some i => pure (some i)
+            | none => pure (← elabTerms ["⟨by decide⟩"] t)[0]?
+          if let some i := i? then next := next.push (a.push i, sum)
+          continue
+        -- a value a hypothesis defines from the earlier ones
+        if let some (_, e) := defs.find? fun (v, e) =>
+            v == x.fvarId! && !e.hasAnyFVar (fun f => !pre.any (·.fvarId! == f)) then
+          next := next.push (a.push (← instantiateMVars (e.replaceFVars pre a)).headBeta, sum)
           continue
         let vs ← match cache.find? (·.1 == t) with
           | some (_, vs) => pure vs
           | none => do
             let some vs ← smallValues t | return none
-            let vs := vs.extract 0 per
             cache := cache.push (t, vs)
             pure vs
-        for v in vs do next := next.push (a.push v)
-      partials := next.extract 0 600
+        for i in [0:vs.size] do
+          if sum + i ≤ 16 then next := next.push (a.push vs[i]!, sum + i)
+      partials := next
+    let tries := ((partials.qsort (·.2 < ·.2)).extract 0 cap).map (·.1)
     let mut tried := 0
     let mut decided := 0
-    for a in partials do
+    for a in tries do
       if ← overBudget then return none
       -- nothing settles after 30 tries: the statement is out of reach
       if tried ≥ 30 && decided == 0 then return none

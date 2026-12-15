@@ -125,12 +125,24 @@ which are the most common, don't crowd out the rest.
    4 elements), permutations of `Fin k` (identity, a swap, `finRotate k` and
    its inverse), finite sets of any covered type (∅, {a}, {b}, {a, b},
    {a, b, c}) and pairs of covered types. A type variable becomes `Fin 2` or
-   `Fin 3`. Variables are assigned in order, so a later type can depend on an
+   `Fin 3`; a type defined as another (`Matrix`, `Set`) is unfolded once.
+   Variables are assigned in order, so a later type can depend on an
    earlier value (`i : Fin n`), and instance arguments (`[Fintype α]`,
-   `[NeZero n]`) are synthesized for the values chosen. A counterexample is
-   one where every hypothesis is shown true and the conclusion false by
-   `decide`, or by `norm_num` (with `Finset.sum_range_succ`), so it is
-   kernel-checked.
+   `[NeZero n]`) are synthesized for the values chosen, or built as
+   `⟨by decide⟩`. Combinations are tried smallest first (by the sum of the
+   values' positions in their lists), up to 600, or 300 with a real or
+   rational variable.
+
+   Some values are built from the hypotheses instead of guessed: `x = e`
+   gives `x := e`, `∀ i j, A i j = e` gives `A := fun i j => e`, and
+   `a + b + c = 3` gives `c := 3 - (a + b)`, once the other variables have
+   values. These are only candidates; the hypotheses are still checked.
+
+   A counterexample is one where every hypothesis is shown true and the
+   conclusion false by `decide`, `intros; rfl` (for a hypothesis a value was
+   built from), or `norm_num` (with `Finset.sum_range_succ`,
+   `Fin.sum_univ_succ`, `Matrix.det_fin_two`/`three` and the file's own
+   definitions), so it is kernel-checked.
 4. Automation on the negation: `decide`, `simp`, `norm_num`, `grind`,
    `simp_all`.
 5. Random testing with Plausible, for mutants still undecided, when the
@@ -152,14 +164,16 @@ answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
 in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis, a
-type variable, a `Fin n` that depends on `n`), and checks each verdict and
-hypothesis reading. Core Lean only: it runs on a small machine. Currently
-16/16.
+type variable, a `Fin n` that depends on `n`, a function and a sum defined by
+a hypothesis, an instance on a variable), and checks each verdict, hypothesis
+reading and, for some, which changes must be refuted. Core Lean only: it runs
+on a small machine. Currently 19/19.
 
-`bench/MathlibToy.lean` holds 9 toy theorems that need Mathlib (reals, ℕ
-with real casts, permutations, finite sets, a sum over `Finset.range`), with
-the expected verdicts in their docstrings. It runs on a VM
-(`bench/mathlib-toy.sh`); all 9 come out as expected.
+`bench/MathlibToy.lean` holds 10 toy theorems that need Mathlib (reals, ℕ
+with real casts, permutations, finite sets, a sum over `Finset.range`, a
+matrix defined entry by entry), with the expected verdicts in their
+docstrings. It runs on a VM (`bench/mathlib-toy.sh`); all 10 come out as
+expected.
 
 ## Results
 
@@ -226,6 +240,49 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Values built from the hypotheses (2026-12-15)
+
+After the previous change, most undecided mutants had hypotheses that small
+values rarely satisfy. Changes:
+
+- values built from defining hypotheses (`x = e`, `∀ i j, A i j = e`,
+  `a + b + c = 3`);
+- `[NeZero n]` and other `Prop` instances get a value (synthesized, or
+  `⟨by decide⟩`). Before, the search treated them as hypotheses and
+  `decide` couldn't settle them, so every `Fin n` lemma with `[NeZero n]`
+  found nothing;
+- smallest combinations first, instead of cutting every variable to the same
+  number of values;
+- `norm_num` also unfolds the file's own definitions and sums over `Fin n`,
+  and computes 2×2 and 3×3 determinants;
+- `Matrix` and `Set` are unfolded to function types.
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| refuted at small values | 95 | 144 | 96 | 99 |
+| undecided | 184 (63%) | **135 (47%)** | 67 (40%) | 64 (38%) |
+| hypotheses shown needed | 11 / 38 | 18 / 38 | 8 / 22 | 11 / 22 |
+| verdicts | 3 SLACK | 3 SLACK | all OK | all OK |
+| run time | 30.6 min | 33.5 min | 5 min | 5.6 min |
+
+- Over both sets, undecided mutants go from 55% to 43% (199 of 458). Since
+  the start (before the real-number change) that is 80% → 43%.
+- `algebra_83132` (an odd `n > 1` and a matrix given entry by entry, whose
+  determinant is 4) is now judged at `n = 3`: the matrix is built from the
+  hypothesis and its determinant computed by `decide`. 15 of its 17 mutants
+  are refuted, against none before. The three `Fin n` lemmas with
+  `[NeZero n]` go from 26 undecided to 0.
+- `putnam_1962_b5_pair_scaled` needs `0 ≤ b`: false at `a = 0, b = −1,
+  p = 3, j = 1`, which the old cut to 3 values per variable couldn't reach.
+- `rational_ineq` needs `0 ≤ a`: at `a = −1, b = 1`, `c` built as
+  `3 − (a + b)`.
+- One mutant of `problem_84734` went the other way (refuted before,
+  undecided now), from the different order of the search.
+- What is left: hypotheses with no solutions at all (`x ^ 5 + 31 = y ^ 2`
+  has none, which is the theorem, so every mutant that keeps it is
+  vacuously true), true strengthenings nothing proves, √ and other values
+  `norm_num` can't compare, sets and topology.
 
 ### Finite types, permutations, finite sets (2026-12-15)
 
@@ -394,9 +451,11 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are still the main gap (55%). What is left needs values
-  built to satisfy the hypotheses (solve the equations first, or build the
-  matrix the hypothesis describes) rather than more values to try.
+- Undecided mutants are still the main gap (43%). A good part of the rest
+  is vacuously true (hypotheses with no solutions) or true and unproved, so
+  further gains would come from proving more mutants, not refuting them.
+  Mutants that keep an unsatisfiable hypothesis could be recognized and
+  counted apart.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.

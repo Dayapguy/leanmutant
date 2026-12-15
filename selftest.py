@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import leanmutant  # noqa: E402
 
-# theorem -> (verdict, {hypothesis: "needed" | "not needed" | "unknown"})
+# theorem -> (verdict, {hypothesis: "needed" | "not needed" | "unknown"}[, changes that must be refuted])
 EXPECTED = {
     "unused_hyp": ("SLACK", {"h": "not needed"}),
     "used_not_needed": ("SLACK", {"h": "not needed"}),
@@ -31,6 +31,10 @@ EXPECTED = {
     "type_var": ("OK", {"h": "needed"}),
     "fin_dep": ("OK", {"h": "needed"}),
     "bool_and_or": ("SLACK", {"a✝": "needed"}),
+    "fun_def": ("OK", {"hf": "needed"}, ["conclusion→False"]),
+    "sum_def": ("OK", {"ha": "needed", "hb": "needed"}, ["conclusion→False"]),
+    # `i.val < n` holds without `[NeZero n]`, so that instance is not needed
+    "ne_zero_fin": ("SLACK", {}, ["conclusion→False"]),
 }
 
 
@@ -57,7 +61,7 @@ def main() -> int:
         recs = json.loads(out.read_text(encoding="utf-8"))
     got = {t["theorem"]: t for r in recs for t in r["theorems"]}
     bad = 0
-    for name, (verdict, hyps) in EXPECTED.items():
+    for name, (verdict, hyps, *rest) in EXPECTED.items():
         t = got.get(name)
         if t is None:
             print(f"FAIL {name}: missing")
@@ -75,6 +79,9 @@ def main() -> int:
         for h, want in hyps.items():
             if seen.get(h) != want:
                 problems.append(f"{h}: {seen.get(h)}, expected {want}")
+        for op in (rest[0] if rest else []):
+            if not any(m["op"] == op and m["result"] in leanmutant.REFUTED for m in t["mutants"]):
+                problems.append(f"`{op}` not refuted")
         print(("FAIL " if problems else "ok   ") + name + (": " + "; ".join(problems) if problems else ""))
         bad += bool(problems)
     print(f"{len(EXPECTED) - bad}/{len(EXPECTED)} passed")

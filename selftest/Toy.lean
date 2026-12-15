@@ -60,3 +60,16 @@ theorem type_var {α : Type} [DecidableEq α] (a b : α) (h : a = b) : b = a := 
 
 /-- A dependent type: `i : Fin n`. Without `h`, `i.val < n - 1` is false at `n = 1, i = 0`. -/
 theorem fin_dep (n : Nat) (i : Fin n) (h : i.val + 1 < n) : i.val < n - 1 := by omega
+
+/-- A function the hypothesis defines: `f := fun n => 3 * n` satisfies `hf`, so
+`conclusion → False` is refuted there. -/
+theorem fun_def (f : Nat → Nat) (hf : ∀ n, f n = 3 * n) : f 2 = 6 := by rw [hf]
+
+/-- A sum the hypothesis pins down: `c := 100 - (a + b)`, beyond the small values. Without
+`ha`, `c ≤ 100` is false at `a = -1, b = 0, c = 101`. -/
+theorem sum_def (a b c : Int) (h : a + b + c = 100) (ha : 0 ≤ a) (hb : 0 ≤ b) : c ≤ 100 := by
+  omega
+
+/-- An instance argument on a variable: `[NeZero n]` for each small `n`. -/
+theorem ne_zero_fin {n : Nat} [NeZero n] (i : Fin n) : i.val < n := i.isLt
+

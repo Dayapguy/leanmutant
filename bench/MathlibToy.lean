@@ -43,3 +43,10 @@ theorem sum_le_sq (n : ℕ) : ∑ i ∈ Finset.range n, (i : ℝ) ≤ (n : ℝ) 
     have := Finset.mem_range.mp hi; exact_mod_cast this.le
   calc ∑ i ∈ Finset.range n, (i : ℝ) ≤ ∑ _i ∈ Finset.range n, (n : ℝ) := Finset.sum_le_sum this
     _ = (n : ℝ) ^ 2 := by simp [sq]
+
+/-- OK, `hA` needed (false at `A = 0` without it). The hypothesis defines the matrix entry
+by entry, so `A := fun i j => if i = j then 2 else 1` is built from it and `A.det = 4` is
+refuted there. -/
+theorem mat_def (A : Matrix (Fin 2) (Fin 2) ℤ) (hA : ∀ i j, A i j = if i = j then 2 else 1) :
+    A.det = 3 := by
+  rw [Matrix.det_fin_two]; simp only [hA]; decide
