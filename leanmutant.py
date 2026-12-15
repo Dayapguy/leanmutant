@@ -224,6 +224,35 @@ def random_pass(la, project: Path, f: Path, text: str, thms, rec: dict, env: dic
 
 # ---------------------------------------------------------------- judging and report
 
+def undecided_kind(m: dict) -> str:
+    """Why an undecided mutant is undecided, from what the small-value search saw:
+    `held` (true at every tested point where the hypotheses hold), `never met` (at every tested
+    point some hypothesis is shown false), or `untested` (the search could not evaluate it, or
+    could not settle the hypotheses at some points)."""
+    s = m.get("search") or {}
+    if s.get("held"):
+        return "held"
+    if s.get("assignments") and s.get("hypsFalse") == s["assignments"] and s.get("stopped") in ("", "budget"):
+        return "never met"
+    return "untested"
+
+
+def undecided_note(m: dict) -> str:
+    s = m.get("search") or {}
+    k = undecided_kind(m)
+    if k == "held":
+        return f"held at {s['held']} of {s['assignments']} tested points"
+    if k == "never met":
+        return f"no tested point satisfies the hypotheses ({s['assignments']} tried)"
+    return f"not testable: {s['stopped']}" if s.get("stopped") else ""
+
+
+def hyps_never_met(t: dict) -> dict | None:
+    """The search stats of `conclusion→False` when no small value satisfies the hypotheses."""
+    m = next((m for m in t["mutants"] if m["op"] == "conclusion→False"), None)
+    return m.get("search") if m and m["result"] == "unknown" and undecided_kind(m) == "never met" else None
+
+
 def classify(t: dict) -> dict:
     """Theorem-level reading of the mutants: verdict, findings, hypothesis map."""
     ms = t["mutants"]
@@ -274,7 +303,9 @@ def classify(t: dict) -> dict:
             "judged": len(judged),
             "proved": sum(m["result"] in PROVED for m in judged),
             "refuted": sum(m["result"] in REFUTED for m in judged),
-            "unknown": sum(m["result"] == "unknown" for m in judged)}
+            "unknown": sum(m["result"] == "unknown" for m in judged),
+            **{k: sum(m["result"] == "unknown" and undecided_kind(m) == k for m in judged)
+               for k in ("held", "never met", "untested")}}
 
 
 def display_name(n: str) -> str:
@@ -341,9 +372,17 @@ def render(recs: list[dict]) -> str:
     allc = [(r, t, classify(t)) for r in recs for t in r["theorems"]]
     counts = {v: sum(c["verdict"] == v for _, _, c in allc) for v in ICON}
     out.append(f"{len(allc)} theorems: " + ", ".join(f"{ICON[v]} {v} {n}" for v, n in counts.items()))
-    tot = {k: sum(c[k] for _, _, c in allc) for k in ("judged", "proved", "refuted", "unknown")}
+    tot = {k: sum(c[k] for _, _, c in allc)
+           for k in ("judged", "proved", "refuted", "unknown", "held", "never met", "untested")}
     out.append(f"\n{tot['judged']} mutants judged: {tot['proved']} proved, {tot['refuted']} refuted, "
-               f"{tot['unknown']} undecided.\n")
+               f"{tot['unknown']} undecided. Of these, {tot['held']} held at every tested point, "
+               f"{tot['never met']} have hypotheses no tested point satisfies, and {tot['untested']} "
+               f"could not be tested.\n")
+    vac = [t["theorem"] for _, t, _ in allc if hyps_never_met(t)]
+    if vac:
+        out.append(f"No small values satisfy the hypotheses of {len(vac)} theorem(s): "
+                   + ", ".join(f"`{n}`" for n in vac) + ". Changes to their conclusions can't be "
+                   "refuted by testing.\n")
     for v in ICON:
         out.append(f"- {ICON[v]} **{v}**: {MEANING[v]}.")
     out.append("")
@@ -362,6 +401,11 @@ def render(recs: list[dict]) -> str:
                            "nothing below means much.\n")
             if t["replay"] != "ok":
                 out.append(f"Re-running the original proof: {t['replay']}.\n")
+            nm = hyps_never_met(t)
+            if nm:
+                out.append(f"No small values satisfy the hypotheses ({nm['assignments']} tried), and nothing "
+                           "proves them contradictory. If they can't hold together, the theorem says "
+                           "nothing; either way, changes to the conclusion can't be refuted by testing.\n")
             for _, text in c["findings"]:
                 out.append(f"- {text}")
             if c["findings"]:
@@ -385,6 +429,8 @@ def render(recs: list[dict]) -> str:
                 how = m.get("method", "")
                 if m.get("counterexample"):
                     how += f" ({short(m['counterexample'], 100)})"
+                if m["result"] == "unknown":
+                    how = (how + "; " if how else "") + undecided_note(m)
                 out.append(f"| {m['id']} | {m['op']} | {m['site']} | {m['direction']} | {m['result']} | "
                            f"{how.replace('|', '/')} |")
             out.append("\n</details>\n")

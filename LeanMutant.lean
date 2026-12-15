@@ -450,9 +450,11 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
   if let some fk := permOf? then
     unless fk.isAppOfArity ``Fin 1 do return none
     let some k ← evalNat fk.appArg! | return none
-    if k == 0 || k > 4 then return none
-    let vs ← elabTerms [s!"(1 : Equiv.Perm (Fin {k}))", s!"Equiv.swap (0 : Fin {k}) {k - 1}",
-      s!"finRotate {k}", s!"(finRotate {k}).symm"] t
+    if k > 4 then return none
+    -- below 3 the swap, the rotation and its inverse coincide (or are the identity)
+    let srcs := [s!"(1 : Equiv.Perm (Fin {k}))", s!"Equiv.swap (0 : Fin {k}) {k - 1}",
+      s!"finRotate {k}", s!"(finRotate {k}).symm"]
+    let vs ← elabTerms (srcs.take (if k ≤ 1 then 1 else if k == 2 then 2 else 4)) t
     return if vs.isEmpty then none else some vs
   -- finite sets (Mathlib) of a covered type: ∅, {a}, {b}, {a, b}, {a, b, c}
   if t.isAppOfArity `Finset 1 then
@@ -568,15 +570,43 @@ def evalAt (norm : Option Syntax) (p : Expr) : MetaM (Option Bool × Bool) := do
   if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return (some false, true)
   return (none, false)
 
+/-- What the small-value search saw when it found no counterexample. -/
+structure SearchStats where
+  /-- assignments of the variables tried -/
+  assignments : Nat := 0
+  /-- of these, where some hypothesis was decided false -/
+  hypsFalse : Nat := 0
+  /-- where every hypothesis was decided true -/
+  hypsMet : Nat := 0
+  /-- of these, where the conclusion was decided true too -/
+  held : Nat := 0
+  /-- why the search stopped before its end, or "" -/
+  stopped : String := ""
+  deriving ToJson
+
+/-- `¬∃ x, p x` as `∀ x, ¬p x` and `¬(a ∧ b)` as `a → ¬b` at the end of a statement, so the
+search can assign `x` and test `a`. Both are equivalences: a counterexample to the result is
+one to the original. -/
+partial def openNegations (e : Expr) : MetaM Expr :=
+  forallTelescope e fun xs c => do
+    let some p := c.app1? ``Not | return e
+    if let some (_, .lam n t b _) := p.app2? ``Exists then
+      return ← mkForallFVars xs (← openNegations (.forallE n t (mkNot b) .default))
+    if let some (a, b) := p.app2? ``And then
+      return ← mkForallFVars xs (← openNegations (.forallE `h a (mkNot b) .default))
+    return e
+
 /-- A counterexample at small values, checked by `decide` or `norm_num` (Mathlib):
 values for every variable (ℕ, ℤ, ℚ, ℝ, Bool, Prop, lists, options, `Fin k`, permutations
 of `Fin k`, finite sets, pairs, simple functions; a type variable becomes `Fin 2` or
 `Fin 3`) such that every hypothesis evaluates to true and the conclusion to false.
 Variables are assigned in order, so a later type can depend on an earlier value
 (`i : Fin n`); instance arguments are synthesized for the values chosen. -/
-def smallCounterexample (m0 : Expr) : MetaM (Option (String × String)) := do
+def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × SearchStats) := do
   let ps := (collectLevelParams {} m0).params.toList
-  let m := m0.instantiateLevelParams ps (ps.map fun _ => levelZero)
+  let m ← openNegations (m0.instantiateLevelParams ps (ps.map fun _ => levelZero))
+  let stop (why : String) : MetaM (Option (String × String) × SearchStats) :=
+    return (none, { stopped := why })
   forallTelescope m fun xs concl => do
     let mut data := #[]
     let mut hyps := #[]
@@ -586,10 +616,11 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String)) := do
       let t ← inferType x
       if (← isProp t) && !(← isInst x) then hyps := hyps.push t else data := data.push x
     let free ← data.filterM fun x => return !(← isInst x)
-    if free.isEmpty || free.size > 4 then return none
+    if free.isEmpty then return ← stop "no variables"
+    if free.size > 4 then return ← stop "more than 4 variables"
     -- a hypothesis that mentions another hypothesis can't be decided on its own
     if hyps.any (fun h => h.hasAnyFVar fun f => xs.any (fun x => x.fvarId! == f) && !data.any (·.fvarId! == f)) then
-      return none
+      return ← stop "a hypothesis about a hypothesis"
     let norm ← normTactic m
     -- with a real or rational variable fewer assignments: each check may need `norm_num`
     let fieldVar ← free.anyM fun x => return isField (← instantiateMVars (← inferType x))
@@ -597,7 +628,9 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String)) := do
     let defs ← hypDefinitions data hyps
     -- each value carries its index in its list; assignments are tried smallest index
     -- sum first, so every variable gets small values before any gets large ones
-    let mut cache : Array (Expr × Array Expr) := #[]
+    let mut cache : Array (Expr × Option (Array Expr)) := #[]
+    -- a type without small values only cuts its branch (`Perm (Fin 5)` at `n = 5`)
+    let mut noValues : Option Expr := none
     let mut partials : Array (Array Expr × Nat) := #[(#[], 0)]
     for x in data do
       let inst ← isInst x
@@ -618,22 +651,29 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String)) := do
             v == x.fvarId! && !e.hasAnyFVar (fun f => !pre.any (·.fvarId! == f)) then
           next := next.push (a.push (← instantiateMVars (e.replaceFVars pre a)).headBeta, sum)
           continue
-        let vs ← match cache.find? (·.1 == t) with
-          | some (_, vs) => pure vs
+        let vs? ← match cache.find? (·.1 == t) with
+          | some (_, vs?) => pure vs?
           | none => do
-            let some vs ← smallValues t | return none
-            cache := cache.push (t, vs)
-            pure vs
+            let vs? ← smallValues t
+            cache := cache.push (t, vs?)
+            pure vs?
+        let some vs := vs? | noValues := some t; continue
         for i in [0:vs.size] do
           if sum + i ≤ 16 then next := next.push (a.push vs[i]!, sum + i)
       partials := next
+    if partials.isEmpty then
+      match noValues with
+      | some t => return ← stop s!"no small values of {← pp t}"
+      | none => return ← stop "no values"
     let tries := ((partials.qsort (·.2 < ·.2)).extract 0 cap).map (·.1)
     let mut tried := 0
     let mut decided := 0
+    let mut st : SearchStats := {}
     for a in tries do
-      if ← overBudget then return none
+      if ← overBudget then return (none, { st with stopped := "budget" })
       -- nothing settles after 30 tries: the statement is out of reach
-      if tried ≥ 30 && decided == 0 then return none
+      if tried ≥ 30 && decided == 0 then return (none, { st with stopped := "nothing decided" })
+      st := { st with assignments := st.assignments + 1 }
       let mut ok := true
       let mut usedNorm := false
       for h in hyps do
@@ -641,18 +681,21 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String)) := do
         let (v, n) ← evalAt norm (h.replaceFVars data a)
         if v.isSome then decided := decided + 1
         usedNorm := usedNorm || n
+        if v == some false then st := { st with hypsFalse := st.hypsFalse + 1 }
         if v != some true then ok := false; break
       unless ok do continue
+      st := { st with hypsMet := st.hypsMet + 1 }
       tried := tried + 1
       let (v, n) ← evalAt norm (concl.replaceFVars data a)
       if v.isSome then decided := decided + 1
+      if v == some true then st := { st with held := st.held + 1 }
       if v == some false then
         let mut parts := #[]
         for (x, val) in data.zip a do
           unless ← isInst x do
             parts := parts.push s!"{(← x.fvarId!.getUserName).eraseMacroScopes} = {← pp val}"
-        return some (", ".intercalate parts.toList, if usedNorm || n then "norm_num" else "decide")
-    return none
+        return (some (", ".intercalate parts.toList, if usedNorm || n then "norm_num" else "decide"), st)
+    return (none, st)
 
 structure MutResult where
   id : Nat
@@ -665,6 +708,8 @@ structure MutResult where
   result : String
   method : String := ""
   counterexample : Option String := none
+  /-- for a mutant the small-value search did not refute -/
+  search : Option SearchStats := none
   ms : Nat := 0
   deriving ToJson
 
@@ -680,8 +725,10 @@ def judge (replay? : Option Replay) (replayHb : Nat) (m : Mutant) : TermElabM Mu
       return ← fin { base with result := "proved-by-original-proof" }
   if let some t ← withBudget (tryAutomationWith proveBattery c.expr) then
     return ← fin { base with result := "proved-by-automation", method := t }
-  if let some (at_, how) ← withBudget (smallCounterexample c.expr) then
+  let (cex, stats) ← withBudget (smallCounterexample c.expr)
+  if let some (at_, how) := cex then
     return ← fin { base with result := "refuted-by-decide", method := how, counterexample := some at_ }
+  let base := { base with search := some stats }
   let refuted ← withBudget do
     for (name, src) in refuteTactics do
       if let some tac ← parseTactic? s!"({src})" then

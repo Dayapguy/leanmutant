@@ -119,8 +119,7 @@ which are the most common, don't crowd out the rest.
 3. Small values for up to 4 variables (at most 600 combinations): ℕ 0–8,
    ℤ −4–4, `Bool`, `True`/`False` for a `Prop`, a few short lists of
    naturals, `Option ℕ`, constant functions, and `· == 0`, `· != 0`, `id`,
-   `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2, 4, −2, 3, −1/2 (at most 150
-   combinations, spread evenly over the variables), and `id`, `· + 1`,
+   `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2, 4, −2, 3, −1/2, and `id`, `· + 1`,
    `2 * ·`, `-·` for functions ℝ → ℝ. With Mathlib, also `Fin k` (its first
    4 elements), permutations of `Fin k` (identity, a swap, `finRotate k` and
    its inverse), finite sets of any covered type (∅, {a}, {b}, {a, b},
@@ -143,6 +142,19 @@ which are the most common, don't crowd out the rest.
    built from), or `norm_num` (with `Finset.sum_range_succ`,
    `Fin.sum_univ_succ`, `Matrix.det_fin_two`/`three` and the file's own
    definitions), so it is kernel-checked.
+
+   A conclusion `¬∃ x, p x ∧ q x` is tested as `∀ x, p x → ¬q x` (the two
+   are equivalent), so `x` gets values too.
+
+   When the search finds no counterexample, it records what it saw, and the
+   report sorts each undecided mutant into one of three kinds: **held** (the
+   conclusion was true at every tested point where the hypotheses hold),
+   **never met** (no tested point satisfies the hypotheses), or **untested**
+   (the search could not evaluate it: too many variables, a type without
+   small values, nothing `decide` or `norm_num` could settle). When
+   `conclusion → False` is never met, the theorem gets a note: its
+   hypotheses may have no solutions at all, and then changes to the
+   conclusion can't be refuted by testing.
 4. Automation on the negation: `decide`, `simp`, `norm_num`, `grind`,
    `simp_all`.
 5. Random testing with Plausible, for mutants still undecided, when the
@@ -159,15 +171,16 @@ Every proof found in steps 1, 2 and 4 is checked by the kernel (leanaudit's
 python selftest.py
 ```
 
-Runs leanmutant on `selftest/Toy.lean`, 14 core-Lean theorems with known
+Runs leanmutant on `selftest/Toy.lean`, 21 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
 in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis, a
 type variable, a `Fin n` that depends on `n`, a function and a sum defined by
-a hypothesis, an instance on a variable), and checks each verdict, hypothesis
-reading and, for some, which changes must be refuted. Core Lean only: it runs
-on a small machine. Currently 19/19.
+a hypothesis, an instance on a variable, a hypothesis that only large values
+meet, a negated existential), and checks each verdict, hypothesis reading
+and, for some, which changes must be refuted and how undecided ones are
+sorted. Core Lean only: it runs on a small machine. Currently 21/21.
 
 `bench/MathlibToy.lean` holds 10 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
@@ -240,6 +253,52 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Sorting the undecided mutants (2026-12-15)
+
+The search now records what it saw when it finds no counterexample, and the
+report sorts each undecided mutant: **held** (true at every tested point
+where the hypotheses hold), **never met** (at every tested point some
+hypothesis is shown false), or **untested** (the search couldn't evaluate
+it). Two changes to the search came with it: a conclusion `¬∃ x, …` is
+opened into `∀ x, ¬…` so `x` gets values, and a type with no small values
+(`Perm (Fin 0)` at `n = 0`) only cuts that branch instead of ending the
+search.
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| refuted at small values | 144 | 157 | 99 | 99 |
+| undecided | 135 (47%) | **122 (42%)** | 64 (38%) | 64 (38%) |
+| — held at every tested point | | 43 | | 13 |
+| — hypotheses never met | | 19 | | 0 |
+| — untested | | 60 | | 51 |
+| hypotheses shown needed | 18 / 38 | 19 / 38 | 11 / 22 | 11 / 22 |
+| verdicts | 3 SLACK | 3 SLACK | all OK | all OK |
+| run time | 33.5 min | 31.2 min | 5.6 min | 5.1 min |
+
+- Over both sets, 186 of 458 mutants (41%) are undecided: 56 held, 19
+  never met, 111 untested.
+- **Never met:** all 19 are in two lemmas of the `x ^ 5 + 31 = y ^ 2`
+  proof (`x_mod_four_eq_one`, `neg_one_square_mod`) plus one change to a
+  matrix definition. That equation has no solutions (it is what
+  `problem_414270` proves), so these lemmas are vacuous by design: they are
+  steps of a proof by contradiction. The report now says so instead of
+  counting their mutants as plain undecided.
+- **Opened `¬∃`:** 12 more mutants of `problem_414270` (4 in each of its 3
+  copies) are refuted. One is `31 → 32`: `x ^ 5 + 32 = y ^ 2` holds at
+  `x = 2, y = 8`.
+- **Held:** mostly the real inequalities (`problem_364550`,
+  `rational_ineq`, `sqrt_ge_rational`), the `problem_414270`
+  strengthenings, and the Putnam sum identities. These are the candidates
+  for true strengthenings that nothing proves.
+- **Untested:** mostly hypotheses the search can't settle at some points
+  (`IsCycle`, `StrictMonoOn`, `∀ n` over ℕ, sets of rationals, convex
+  sets), plus `problem_548489` (more than 4 variables after unfolding).
+- The first version of the sort called a mutant "never met" when some
+  tested points failed a hypothesis and the rest were undecided. That
+  mislabelled `perm_eq_one_or_of_isCycle` and `putnam_1963_a2`, whose
+  hypotheses do hold (at `ρ = finRotate 3`; at a function equal to `id` from
+  1 on). Now every tested point must fail.
 
 ### Values built from the hypotheses (2026-12-15)
 
@@ -451,11 +510,12 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are still the main gap (43%). A good part of the rest
-  is vacuously true (hypotheses with no solutions) or true and unproved, so
-  further gains would come from proving more mutants, not refuting them.
-  Mutants that keep an unsatisfiable hypothesis could be recognized and
-  counted apart.
+- Undecided mutants are still the main gap (41%). Of these, 30% held at
+  every tested point (likely true, so they need proving, not more values),
+  10% have hypotheses no small value meets, and 60% are untested, mostly
+  because a hypothesis (`IsCycle`, `StrictMonoOn`, a `∀` over ℕ) can't be
+  evaluated. Bounded checks of such hypotheses (`∀ n < 10`) would be the
+  next lever there.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.

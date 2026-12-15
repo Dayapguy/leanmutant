@@ -73,3 +73,17 @@ theorem sum_def (a b c : Int) (h : a + b + c = 100) (ha : 0 ≤ a) (hb : 0 ≤ b
 /-- An instance argument on a variable: `[NeZero n]` for each small `n`. -/
 theorem ne_zero_fin {n : Nat} [NeZero n] (i : Fin n) : i.val < n := i.isLt
 
+
+/-- The hypothesis holds only beyond the small values (`x > 100`): changes to the conclusion
+that no automation settles stay undecided, marked "hypotheses never met". -/
+theorem beyond_small (x : Nat) (h : 100 < x) : 50 < x := by omega
+
+/-- A negated existential: the search tests it as `∀ x, x * x = 4 → ¬x ≠ 2`, so the change
+`x ≠ 2` → `x = 2` is refuted at `x = 2`. Changing `4` to `3` or `5` keeps it true (neither is a
+square), and the original proof still works: REVIEW. -/
+theorem no_other_root : ¬∃ x : Nat, x * x = 4 ∧ x ≠ 2 := by
+  intro ⟨x, h1, h2⟩
+  have : x < 3 := Nat.lt_of_not_le fun h => by have := Nat.mul_le_mul h h; omega
+  have : x ≠ 0 := by intro h0; rw [h0] at h1; exact absurd h1 (by decide)
+  have : x ≠ 1 := by intro h0; rw [h0] at h1; exact absurd h1 (by decide)
+  omega

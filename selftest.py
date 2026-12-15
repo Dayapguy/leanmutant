@@ -12,14 +12,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import leanmutant  # noqa: E402
 
-# theorem -> (verdict, {hypothesis: "needed" | "not needed" | "unknown"}[, changes that must be refuted])
+# theorem -> (verdict, {hypothesis: "needed" | "not needed" | "unknown"}[, changes that must be refuted
+#             [, {change: how it stays undecided ("held" | "never met" | "untested")}]])
 EXPECTED = {
     "unused_hyp": ("SLACK", {"h": "not needed"}),
     "used_not_needed": ("SLACK", {"h": "not needed"}),
     "needed": ("OK", {"h": "needed"}),
     "vacuous": ("FLAG", {"h1": "needed", "h2": "needed"}),
     # the counterexample n = 11 is beyond the small-value search; Plausible (Mathlib) finds it
-    "truncated": ("SLACK", {"h": "unknown"}),
+    "truncated": ("SLACK", {"h": "unknown"}, [], {"drop hypothesis": "held"}),
     "tight": ("OK", {"h": "needed"}),
     "term_mode": ("SLACK", {"hp": "needed", "hq": "not needed"}),
     "exists_square": ("OK", {}),
@@ -35,6 +36,9 @@ EXPECTED = {
     "sum_def": ("OK", {"ha": "needed", "hb": "needed"}, ["conclusion→False"]),
     # `i.val < n` holds without `[NeZero n]`, so that instance is not needed
     "ne_zero_fin": ("SLACK", {}, ["conclusion→False"]),
+    "beyond_small": ("SLACK", {"h": "needed"}, [], {"conclusion→False": "never met"}),
+    # 4 → 3 or 5 keeps it true (neither is a square): REVIEW
+    "no_other_root": ("REVIEW", {}, ["≠→=", "∧→∨"]),
 }
 
 
@@ -82,6 +86,11 @@ def main() -> int:
         for op in (rest[0] if rest else []):
             if not any(m["op"] == op and m["result"] in leanmutant.REFUTED for m in t["mutants"]):
                 problems.append(f"`{op}` not refuted")
+        for op, kind in (rest[1] if len(rest) > 1 else {}).items():
+            got_kinds = {leanmutant.undecided_kind(m) if m["result"] == "unknown" else m["result"]
+                         for m in t["mutants"] if m["op"] == op}
+            if got_kinds != {kind}:
+                problems.append(f"`{op}`: {sorted(got_kinds)}, expected {kind}")
         print(("FAIL " if problems else "ok   ") + name + (": " + "; ".join(problems) if problems else ""))
         bad += bool(problems)
     print(f"{len(EXPECTED) - bad}/{len(EXPECTED)} passed")
