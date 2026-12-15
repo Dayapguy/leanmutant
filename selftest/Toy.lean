@@ -53,3 +53,10 @@ theorem take_length_le (xs : List Nat) (i : Nat) : (xs.take i).length ≤ i := b
 /-- Booleans, with an unnamed hypothesis: the conclusion could be `&&`. -/
 theorem bool_and_or (a b : Bool) : (a && b) = true → (a || b) = true := by
   cases a <;> cases b <;> simp
+
+/-- A type variable with an instance: without `h`, `b = a` is false at `α = Fin 2`,
+`a = 0`, `b = 1`, so `h` is needed. -/
+theorem type_var {α : Type} [DecidableEq α] (a b : α) (h : a = b) : b = a := h.symm
+
+/-- A dependent type: `i : Fin n`. Without `h`, `i.val < n - 1` is false at `n = 1, i = 0`. -/
+theorem fin_dep (n : Nat) (i : Fin n) (h : i.val + 1 < n) : i.val < n - 1 := by omega

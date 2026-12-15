@@ -1,0 +1,45 @@
+import Mathlib
+
+/-! Toy theorems that need Mathlib, with known answers: reals, ℕ with real casts,
+permutations, finite sets (run on a Mathlib project: `bench/mathlib-toy.sh`). Expected
+verdicts are in each docstring. -/
+
+/-- OK. `0 < x ^ 2` is false at `x = 0` (checked by `norm_num`). -/
+theorem r_sq_nonneg (x : ℝ) : 0 ≤ x ^ 2 := by positivity
+
+/-- OK, `h` needed: without it `1 ≤ x ^ 2` is false at `x = 0`; with `0 ≤ x` in its place,
+at `x = 1/2`. -/
+theorem r_needed (x : ℝ) (h : 1 ≤ x) : 1 ≤ x ^ 2 := by nlinarith
+
+/-- OK. `1 * x / (x + 1) ≤ 2` follows from the theorem under `0 ≤ x` (`gcongr`), so it is
+skipped rather than reported as REVIEW; `3 * x / (x + 1) ≤ 2` is false at `x = 4`. -/
+theorem r_gcongr (x : ℝ) (hx : 0 ≤ x) : 2 * x / (x + 1) ≤ 2 := by
+  rw [div_le_iff₀ (by linarith)]; linarith
+
+/-- REVIEW, and `h` not needed (`x ^ 2 + 1 > 0` always). The REVIEW is fair: under `0 < x`,
+`0 < x ^ 3 + 1` holds too, so the exponent isn't pinned down. -/
+theorem r_unneeded (x : ℝ) (h : 0 < x) : 0 < x ^ 2 + 1 := by positivity
+
+/-- SLACK, two variables: `hab` is needed (without it `a * b ≤ b` fails at `a = 2, b = 1`),
+`ha` is not (for `a < 0`, `a * b ≤ 0 ≤ b`). -/
+theorem r_two (a b : ℝ) (ha : 0 ≤ a) (hab : a ≤ 1) (hb : 0 ≤ b) : a * b ≤ b := by nlinarith
+
+/-- OK, `h` needed: without it `1 ≤ (n : ℝ)` is false at `n = 0` (a natural variable,
+a real conclusion: `norm_num` decides it). -/
+theorem n_cast (n : ℕ) (h : 1 ≤ n) : (1 : ℝ) ≤ n := by exact_mod_cast h
+
+/-- OK, `h` needed: without it, false at `α = Fin 3`, `σ = finRotate 3`. -/
+theorem perm_sq {α : Type} [DecidableEq α] (σ : Equiv.Perm α) (h : σ * σ = 1) (x : α) :
+    σ (σ x) = x := by
+  rw [← Equiv.Perm.mul_apply, h, Equiv.Perm.one_apply]
+
+/-- OK, `h` needed: without it `0 < s.card - 1` is false at `s = ∅`. -/
+theorem card_pred (s : Finset ℕ) (h : 2 ≤ s.card) : 0 < s.card - 1 := by omega
+
+/-- OK. A sum over `Finset.range` with a real cast; stronger versions are false:
+`< n ^ 2` at `n = 0`, `≤ n ^ 1` at `n = 4` (`0 + 1 + 2 + 3 = 6`). -/
+theorem sum_le_sq (n : ℕ) : ∑ i ∈ Finset.range n, (i : ℝ) ≤ (n : ℝ) ^ 2 := by
+  have : ∀ i ∈ Finset.range n, (i : ℝ) ≤ n := fun i hi => by
+    have := Finset.mem_range.mp hi; exact_mod_cast this.le
+  calc ∑ i ∈ Finset.range n, (i : ℝ) ≤ ∑ _i ∈ Finset.range n, (n : ℝ) := Finset.sum_le_sum this
+    _ = (n : ℝ) ^ 2 := by simp [sq]

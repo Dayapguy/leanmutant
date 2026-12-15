@@ -118,13 +118,19 @@ which are the most common, don't crowd out the rest.
    `linarith`, `nlinarith`, `norm_num at *`.
 3. Small values for up to 4 variables (at most 600 combinations): ℕ 0–8,
    ℤ −4–4, `Bool`, `True`/`False` for a `Prop`, a few short lists of
-   naturals, `Option ℕ`, pairs of naturals, constant functions, and
-   `· == 0`, `· != 0`, `id`, `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2,
-   4, −2, 3, −1/2 (at most 150 combinations, spread evenly over the
-   variables), and `id`, `· + 1`, `2 * ·`, `-·` for functions ℝ → ℝ. A
-   counterexample is one where every hypothesis is shown true and the
-   conclusion false by `decide`, or by `norm_num` when a variable is real or
-   rational, so it is kernel-checked.
+   naturals, `Option ℕ`, constant functions, and `· == 0`, `· != 0`, `id`,
+   `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2, 4, −2, 3, −1/2 (at most 150
+   combinations, spread evenly over the variables), and `id`, `· + 1`,
+   `2 * ·`, `-·` for functions ℝ → ℝ. With Mathlib, also `Fin k` (its first
+   4 elements), permutations of `Fin k` (identity, a swap, `finRotate k` and
+   its inverse), finite sets of any covered type (∅, {a}, {b}, {a, b},
+   {a, b, c}) and pairs of covered types. A type variable becomes `Fin 2` or
+   `Fin 3`. Variables are assigned in order, so a later type can depend on an
+   earlier value (`i : Fin n`), and instance arguments (`[Fintype α]`,
+   `[NeZero n]`) are synthesized for the values chosen. A counterexample is
+   one where every hypothesis is shown true and the conclusion false by
+   `decide`, or by `norm_num` (with `Finset.sum_range_succ`), so it is
+   kernel-checked.
 4. Automation on the negation: `decide`, `simp`, `norm_num`, `grind`,
    `simp_all`.
 5. Random testing with Plausible, for mutants still undecided, when the
@@ -145,13 +151,15 @@ Runs leanmutant on `selftest/Toy.lean`, 14 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
-in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis),
-and checks each verdict and hypothesis reading. Core Lean only: it runs on a
-small machine. Currently 14/14.
+in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis, a
+type variable, a `Fin n` that depends on `n`), and checks each verdict and
+hypothesis reading. Core Lean only: it runs on a small machine. Currently
+16/16.
 
-`bench/RealsToy.lean` holds five theorems over ℝ with their expected
-verdicts in the docstrings. It needs Mathlib, so it runs on a VM
-(`bench/reals.sh`); all five come out as expected.
+`bench/MathlibToy.lean` holds 9 toy theorems that need Mathlib (reals, ℕ
+with real casts, permutations, finite sets, a sum over `Finset.range`), with
+the expected verdicts in their docstrings. It runs on a VM
+(`bench/mathlib-toy.sh`); all 9 come out as expected.
 
 ## Results
 
@@ -218,6 +226,43 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Finite types, permutations, finite sets (2026-12-15)
+
+Most of the mutants still undecided after the real-number change fell into
+two groups: statements over ℕ whose conclusion is about ℝ (casts, sums over
+`Finset.range`), where `norm_num` was only tried when a *variable* was real,
+and statements over a type variable, `Fin n` or permutations, where the
+search gave up on the first type variable or instance argument. Changes:
+
+- `norm_num` (with `Finset.sum_range_succ`) is tried whenever `decide` can't
+  settle a closed statement, whatever the variables' types;
+- variables are assigned in order, instance arguments are synthesized, a
+  type variable becomes `Fin 2` or `Fin 3`;
+- small values for `Fin k`, permutations of `Fin k`, finite sets and pairs.
+
+Same files, same VM type, both re-run:
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| refuted at small values | 62 | 95 | 46 | 96 |
+| undecided | 210 (72%) | 184 (63%) | 116 (69%) | **67 (40%)** |
+| hypotheses shown needed | 8 / 38 | 11 / 38 | 3 / 22 | 8 / 22 |
+| verdicts | 3 SLACK | 3 SLACK | all OK | all OK |
+| run time | 30.5 min | 30.6 min | 5 min | 5 min |
+
+- Over both sets, undecided mutants go from 71% to 55% (251 of 458), with no
+  change in verdicts or run time.
+- The PutnamBench gain is almost all the `putnam_1962_b5_*` lemmas: natural
+  variables, real conclusions. For example, `putnam_1962_b5_nat` without
+  `2 ≤ m` is false at `m = 0` (`1/2 < 0`).
+- On Goedel, the permutation lemmas of `algebra_83132` are now refuted with
+  `α = Fin 3`, `ρ = finRotate 3`, `τ = Equiv.swap 0 2`, and the lemmas about
+  finite sets of points in the plane at `P = ∅` or `P = {(0, 0)}`.
+- Still undecided: statements whose hypotheses no small value satisfies
+  (`x ^ 5 + 31 = y ^ 2`, a matrix given entry by entry, a strictly monotone
+  multiplicative `f : ℕ → ℕ`), sets and topology (`putnam_1962_b3`), and
+  true strengthenings nothing proves.
 
 ### Real numbers (2026-12-14)
 
@@ -349,11 +394,9 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are still the main gap (71%). Most of the rest are
-  about finite sets, permutations, sums over ranges, or real statements whose
-  hypotheses no small rational satisfies (`x ^ 5 + 31 = y ^ 2`). Small
-  values for `Finset ℕ` and for `Fin n`-indexed families are the next
-  candidates.
+- Undecided mutants are still the main gap (55%). What is left needs values
+  built to satisfy the hypotheses (solve the equations first, or build the
+  matrix the hypothesis describes) rather than more values to try.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.

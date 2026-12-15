@@ -28,6 +28,8 @@ EXPECTED = {
     "Foo.in_namespace": ("OK", {"h": "needed"}),
     "with_option": ("OK", {"h": "needed"}),
     "take_length_le": ("OK", {}),
+    "type_var": ("OK", {"h": "needed"}),
+    "fin_dep": ("OK", {"h": "needed"}),
     "bool_and_or": ("SLACK", {"a✝": "needed"}),
 }
 
