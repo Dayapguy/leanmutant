@@ -57,3 +57,12 @@ is unfolded to `∀ a ∈ Set.Ici 1, ∀ b ∈ Set.Ici 1, a < b → f a < f b` a
 labelled as not a proof. -/
 theorem mono_on (f : ℕ → ℕ) (hf : StrictMonoOn f (Set.Ici 1)) : f 1 < f 3 :=
   hf (by simp) (by simp) (by norm_num)
+
+/-- OK, `h` needed (without it, false at `ρ = 1`). `IsCycle` is not decidable; the search
+knows `swap 0 2` and `finRotate 3` are cycles by lemma, so `conclusion → False` is refuted. -/
+theorem cycle_ne_one (ρ : Equiv.Perm (Fin 3)) (h : ρ.IsCycle) : ρ ≠ 1 := h.ne_one
+
+/-- OK, `h` needed (without it, false at `m = 2`). `IsRelPrime m 2` is rewritten to
+`Nat.Coprime m 2` and decided, so `conclusion → False` is refuted at `m = 1`. -/
+theorem rel_prime_two (m : ℕ) (h : IsRelPrime m 2) : m ≠ 2 := by
+  rintro rfl; exact absurd (Nat.coprime_iff_isRelPrime.mpr h) (by decide)

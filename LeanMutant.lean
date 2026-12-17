@@ -547,7 +547,9 @@ plus the definitions of the current file that the statement uses. -/
 def normTactic (m : Expr) : MetaM (Option Syntax) := do
   let env ← getEnv
   let base := [`Finset.sum_range_succ, `Finset.prod_range_succ, `Fin.sum_univ_succ,
-    `Fin.prod_univ_succ, `Matrix.det_fin_two, `Matrix.det_fin_three].filter env.contains
+    `Fin.prod_univ_succ, `Matrix.det_fin_two, `Matrix.det_fin_three,
+    -- sums over a finite set as a type (`∑ i : Finset.Icc 1 n, …`)
+    `Finset.sum_coe_sort, `Finset.sum_attach, `Finset.Icc_ofNat_ofNat].filter env.contains
   let locals := m.getUsedConstants.toList.filter fun c =>
     (env.getModuleIdxFor? c).isNone && !isPrivateName c && !c.isInternal && !isMatcherCore env c &&
       match env.find? c with
@@ -555,6 +557,41 @@ def normTactic (m : Expr) : MetaM (Option Syntax) := do
       | _ => false
   let names := (base ++ locals).map toString
   parseTactic? s!"norm_num [{", ".intercalate names}]"
+
+/-- Rewrites into decidable form, then `decide`: `IsRelPrime` on ℕ to `Nat.Coprime`, and
+membership in intervals and set-builder sets (Mathlib names, those that exist here). -/
+def decideRwTactic : MetaM (Option Syntax) := do
+  let env ← getEnv
+  let rws := [("← ", `Nat.coprime_iff_isRelPrime), ("", `Set.mem_Ici), ("", `Set.mem_Iic),
+    ("", `Set.mem_Ioi), ("", `Set.mem_Iio), ("", `Set.mem_Icc), ("", `Set.mem_Ico),
+    ("", `Set.mem_Ioc), ("", `Set.mem_Ioo), ("", `Set.mem_setOf_eq), ("", `Set.mem_univ),
+    ("", `Set.mem_singleton_iff), ("", `Set.mem_insert_iff)].filter (env.contains ·.2)
+  if rws.isEmpty then return none
+  parseTactic? s!"(simp only [{", ".intercalate (rws.map fun (d, n) => d ++ toString n)}] <;> decide)"
+
+/-- Facts no decision procedure reaches, by lemma: which small permutations are cycles. -/
+def knownTactic : MetaM (Option Syntax) := do
+  unless (← getEnv).contains `isCycle_finRotate do return none
+  parseTactic? ("(first | exact isCycle_finRotate | exact isCycle_finRotate.inv" ++
+    " | exact Equiv.Perm.isCycle_swap (by decide) | exact fun h => Equiv.Perm.IsCycle.ne_one h rfl)")
+
+/-- The tactics that evaluate a closed statement besides `decide`. -/
+structure Evaluators where
+  norm : Option Syntax := none
+  decideRw : Option Syntax := none
+  known : Option Syntax := none
+
+def evaluators (m : Expr) : MetaM Evaluators :=
+  return { norm := ← normTactic m, decideRw := ← decideRwTactic, known := ← knownTactic }
+
+/-- `decide`, then the rewrites into decidable form, on `p` and on `¬p`. -/
+def decideEv (ev : Evaluators) (p : Expr) : MetaM (Option Bool) := do
+  if let some b ← decideAt p then return some b
+  let some tac := ev.decideRw | return none
+  if p.hasFVar || p.hasMVar then return none
+  if ← closesBy p tac (tacticHeartbeats / 4) then return some true
+  if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return some false
+  return none
 
 /-- The bound for `k` bounded ℕ quantifiers: about 20 cases each way, at most ~1000 in all. -/
 def forallBound (k : Nat) : Nat :=
@@ -596,23 +633,27 @@ def boundedExists : Expr → Option Expr
     else none
   | _ => none
 
-/-- Truth value of a closed statement: `decide`, then (with `norm` given) `norm_num`
-on it and on its negation, all kernel-checked; last, a `∀` or `∃` over ℕ checked up to a
-bound. The level says what decided: 0 `decide` (or a bounded check that is a proof: a `∀`
+/-- Truth value of a closed statement: `decide` (also after rewriting into decidable form),
+known facts by lemma (`IsCycle`), then `norm_num`, each on it and on its negation and all
+kernel-checked; last, a `∀` or `∃` over ℕ checked up to a bound. The level says what
+decided: 0 `decide` (or a bounded check that is a proof: a `∀`
 found false, an `∃` found true), 1 `norm_num`, 2 a bounded check that is not a proof. -/
-def evalAt (norm : Option Syntax) (p : Expr) : MetaM (Option Bool × Nat) := do
-  if let some b ← decideAt p then return (some b, 0)
+def evalAt (ev : Evaluators) (p : Expr) : MetaM (Option Bool × Nat) := do
+  if let some b ← decideEv ev p then return (some b, 0)
   if p.hasFVar || p.hasMVar then return (none, 0)
+  if let some tac := ev.known then
+    if ← closesBy p tac (tacticHeartbeats / 8) then return (some true, 0)
+    if ← closesBy (mkNot p) tac (tacticHeartbeats / 8) then return (some false, 0)
   -- a hypothesis that defined the value holds by construction (`∀ n, f n = 3 * n`)
   if let some tac ← parseTactic? "(intros; rfl)" then
     if ← closesBy p tac (tacticHeartbeats / 8) then return (some true, 0)
-  if let some tac := norm then
+  if let some tac := ev.norm then
     if ← closesBy p tac (tacticHeartbeats / 4) then return (some true, 1)
     if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return (some false, 1)
   if let some (q, _) ← boundedForall p then
-    if let some b ← decideAt q then return (some b, if b then 2 else 0)
+    if let some b ← decideEv ev q then return (some b, if b then 2 else 0)
   if let some q := boundedExists p then
-    if let some b ← decideAt q then return (some b, if b then 0 else 2)
+    if let some b ← decideEv ev q then return (some b, if b then 0 else 2)
   return (none, 0)
 
 /-- What the small-value search saw when it found no counterexample. -/
@@ -666,7 +707,7 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
     -- a hypothesis that mentions another hypothesis can't be decided on its own
     if hyps.any (fun h => h.hasAnyFVar fun f => xs.any (fun x => x.fvarId! == f) && !data.any (·.fvarId! == f)) then
       return ← stop "a hypothesis about a hypothesis"
-    let norm ← normTactic m
+    let ev ← evaluators m
     -- with a real or rational variable fewer assignments: each check may need `norm_num`
     let fieldVar ← free.anyM fun x => return isField (← instantiateMVars (← inferType x))
     let cap := if fieldVar then 300 else 600
@@ -723,7 +764,7 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
       let mut level := 0
       for h in hyps do
         tried := tried + 1
-        let (v, l) ← evalAt norm (h.replaceFVars data a)
+        let (v, l) ← evalAt ev (h.replaceFVars data a)
         if v.isSome then decided := decided + 1
         level := max level l
         -- a hypothesis only seen false by a bounded check is not shown false
@@ -732,7 +773,7 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
       unless ok do continue
       st := { st with hypsMet := st.hypsMet + 1 }
       tried := tried + 1
-      let (v, l) ← evalAt norm (concl.replaceFVars data a)
+      let (v, l) ← evalAt ev (concl.replaceFVars data a)
       if v.isSome then decided := decided + 1
       if v == some true && l < 2 then st := { st with held := st.held + 1 }
       if v == some false then

@@ -140,8 +140,13 @@ which are the most common, don't crowd out the rest.
    A counterexample is one where every hypothesis is shown true and the
    conclusion false by `decide`, `intros; rfl` (for a hypothesis a value was
    built from), or `norm_num` (with `Finset.sum_range_succ`,
-   `Fin.sum_univ_succ`, `Matrix.det_fin_two`/`three` and the file's own
-   definitions), so it is kernel-checked.
+   `Fin.sum_univ_succ`, `Matrix.det_fin_two`/`three`, `Finset.sum_coe_sort`
+   and the file's own definitions), so it is kernel-checked. Some predicates
+   are first rewritten into decidable form (`IsRelPrime` on ℕ into
+   `Nat.Coprime`, membership in intervals and `{x | …}` into inequalities),
+   and `IsCycle`, which isn't decidable, is settled by lemma for the
+   permutations the search uses (`finRotate k` and swaps are cycles, the
+   identity isn't).
 
    A hypothesis `∀ n : ℕ, …` that none of these settles (`∀ n, f n > 0` at
    `f = id`) is checked for small `n` only, by `decide` on `∀ n < B, …`
@@ -194,11 +199,11 @@ checks each verdict, hypothesis reading and, for some, which changes must be
 refuted and how undecided ones are sorted. Core Lean only: it runs on a small
 machine. Currently 22/22.
 
-`bench/MathlibToy.lean` holds 11 toy theorems that need Mathlib (reals, ℕ
+`bench/MathlibToy.lean` holds 13 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
-matrix defined entry by entry, `StrictMonoOn`), with the expected verdicts in
-their docstrings. It runs on a VM (`bench/mathlib-toy.sh`); all 11 come out
-as expected.
+matrix defined entry by entry, `StrictMonoOn`, `IsCycle`, `IsRelPrime`), with
+the expected verdicts in their docstrings. It runs on a VM
+(`bench/mathlib-toy.sh`); all 13 come out as expected.
 
 ## Results
 
@@ -265,6 +270,45 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Predicates rewritten into decidable form (2026-12-17)
+
+Most untested mutants had a hypothesis `decide` can't evaluate. The ones
+worth a rewrite on these sets: `IsCycle` (by lemma), `IsRelPrime` (into
+`Nat.Coprime`), and sums over a `Finset` used as a type (`∑ i : Finset.Icc
+1 n, …`, through `Finset.sum_coe_sort`).
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| refuted at small values | 163 | 177 | 99 | 101 |
+| undecided | 116 (40%) | **102 (35%)** | 64 (38%) | **62 (37%)** |
+| — held at every tested point | 45 | 47 | 16 | 16 |
+| — hypotheses never met | 19 | 20 | 12 | 17 |
+| — untested | 52 | 35 | 36 | 29 |
+| hypotheses shown needed | 21 / 38 | 22 / 38 | 11 / 22 | 11 / 22 |
+| verdicts | 3 SLACK | 3 SLACK | all OK | all OK |
+| run time | 31.6 min | 36.2 min | 5.5 min | 7.4 min |
+
+- Over both sets, 164 of 458 mutants (36%) are undecided: 63 held, 37
+  never met, 64 untested. At the start it was 80%, all of them untested.
+- `IsCycle`: `perm_eq_one_or_of_isCycle` goes from 9 undecided to 1, and
+  its hypothesis `hτ` is shown needed (without it, `τ = swap 0 2` is
+  neither 1 nor `ρ = finRotate 3`). `det_one_add_permMatrix_of_isCycle`
+  goes from 9 to 3, refuted at `n = 2, σ = swap 0 1`.
+- `putnam_1962_b5` (n an integer, a sum over `Finset.Icc 1 n` as a type,
+  a real power): weakening `n > 1` to `n ≥ 1` is refuted at `n = 1`, where
+  both sides are 1. At `n ≥ 2` `norm_num` still can't open the sum: its
+  summand `↑↑i` defeats the matching of `sum_coe_sort`, and only an explicit
+  function in `rw` gets through. Its 5 conclusion mutants stay untested.
+- `putnam_1963_a2`: with `IsRelPrime` decided, 5 more mutants are seen
+  never met (17 of 20). As before, that's because the search lacks the
+  function (`max n 1`), not because the theorem is vacuous.
+- Not attempted: sets of rationals (`putnam_1962_a6`; evaluating closure
+  under `+` for `{r | 0 < r}` needs a proof, not a computation), convexity
+  in the plane (`putnam_1962_b3`), `√` of non-squares, and `∃ θ : ℝ`
+  conclusions.
+- Runs are 15–35% slower: each evaluation that fails now tries two more
+  tactics.
 
 ### Bounded checks of `∀ n : ℕ` hypotheses (2026-12-15)
 
@@ -560,13 +604,11 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are still the main gap (39%). Of these, a third held
-  at every tested point (likely true, so they need proving, not more
-  values), a sixth have hypotheses no small value meets, and half are
-  untested, mostly because a hypothesis (`IsCycle`, `IsRelPrime`, a set of
-  rationals) can't be evaluated. Rewriting such predicates into decidable
-  forms (`IsRelPrime` into `Nat.Coprime`, `IsCycle` on `Fin k` by
-  enumeration) is a case-by-case job with smaller returns.
+- Undecided mutants are down to 36%: 38% of them held at every tested
+  point (likely true, so they need proving, not more values), 23% have
+  hypotheses no small value meets, and 39% are untested. The untested ones
+  are now spread over a few hard cases (sets of rationals, convexity, `√`,
+  existentials over ℝ), each needing its own work.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.
