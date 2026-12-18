@@ -127,12 +127,15 @@ which are the most common, don't crowd out the rest.
    `· + 1` on ℕ. For ℝ and ℚ: 0, 1, −1, 2, 1/2, 4, −2, 3, −1/2, and `id`, `· + 1`,
    `2 * ·`, `-·` for functions ℝ → ℝ. With Mathlib, also `Fin k` (its first
    4 elements), permutations of `Fin k` (identity, a swap, `finRotate k` and
-   its inverse), finite sets of any covered type (∅, {a}, {b}, {a, b},
+   its inverse; for `Fin 4` also two disjoint swaps, which is not a cycle), finite sets of any covered type (∅, {a}, {b}, {a, b},
    {a, b, c}), pairs of covered types, and sets of numbers (∅, `Set.univ`,
-   `{x | 0 < x}`, `{x | x < 0}`, `{x | 0 ≤ x}`, `{0}`, `{1}`). ℕ and ℤ also
+   `{x | 0 < x}`, `{x | x < 0}`, `{x | 0 ≤ x}`, `{0}`, `{1}`), and structures
+   whose fields are numbers and proofs (`Line` with `a b c : ℝ` and
+   `a ^ 2 + b ^ 2 ≠ 0`: small numbers, the proofs by `decide` or `norm_num`;
+   a value whose proof fails is dropped, never filled with `sorry`). ℕ and ℤ also
    get the neighbours of the statement's own numbers from 8 to 1000 (`9, 10,
-   11` for a `10`), where `d < 10` and `d < 11` part ways. A type variable becomes `Fin 2` or
-   `Fin 3`; a type defined as another (`Matrix`, `Set`) is unfolded once.
+   11` for a `10`), where `d < 10` and `d < 11` part ways. A type variable becomes `Fin 2`,
+   `Fin 3` or `Fin 4`; a type defined as another (`Matrix`, `Set`) is unfolded once.
    Variables are assigned in order, so a later type can depend on an
    earlier value (`i : Fin n`), and instance arguments (`[Fintype α]`,
    `[NeZero n]`) are synthesized for the values chosen, or built as
@@ -227,7 +230,7 @@ Every proof found in steps 1, 2, 4 and 5 is checked by the kernel (leanaudit's
 python selftest.py
 ```
 
-Runs leanmutant on `selftest/Toy.lean`, 26 core-Lean theorems with known
+Runs leanmutant on `selftest/Toy.lean`, 28 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
@@ -237,10 +240,11 @@ a hypothesis, an instance on a variable, a hypothesis that only large values
 meet, a negated existential, a `∀` hypothesis checked up to a bound, a
 hypothesis implied by another, a boundary just above the small values, a
 variable defined from later ones, a conclusion change that follows from the
-original conclusion), and
+original conclusion, a structure with a proof field, a value whose proof fails
+and must be dropped), and
 checks each verdict, hypothesis reading and, for some, which changes must be
 refuted and how undecided ones are sorted. Core Lean only: it runs on a small
-machine. Currently 26/26.
+machine. Currently 28/28.
 
 `bench/MathlibToy.lean` holds 18 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
@@ -314,6 +318,26 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Structures with proof fields, `Fin 4`, and a soundness fix (2026-12-18)
+
+- Values for structures whose fields are numbers and proofs, and a
+  permutation of `Fin 4` that is not a cycle. `perm_eq_one_or_of_isCycle`
+  without `IsCycle` is refuted at `ρ = swap 0 3 * swap 1 2`, `τ = swap 0 3`
+  (`τ` agrees with `ρ` or fixes each point, yet is neither 1 nor `ρ`).
+  `problem_84734`'s `∃ ℓ : Line` gets values, so 6 of its 7 mutants move
+  from untested to held.
+- **Soundness bug, found and fixed in this step:** a structure value whose
+  proof field failed (`⟨0, 0, 0, by norm_num⟩ : Line`, where
+  `0 ^ 2 + 0 ^ 2 ≠ 0` is false) was elaborated with error recovery, which
+  fills the failed proof with `sorry`. The search then "refuted" a true
+  mutant of `problem_84734` at that line, which no real `Line` is. Values are
+  now elaborated without error recovery, and any value containing `sorry` is
+  dropped. A new self-test case (`ordered_le`) fails without the fix. The
+  same path built instance values (`⟨by decide⟩`) before this step;
+  rerunning both sets with the fix changed no other result.
+- Over both sets, 111 of 458 mutants (24%) are undecided: 63 held, 36
+  never met, 12 untested.
 
 ### Held mutants: boundary values, variable order, the original conclusion (2026-12-18)
 
@@ -780,8 +804,8 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are down to 24% (80% at the start): 52% of them held
-  at every tested point, 33% have hypotheses no small value meets, and 15%
+- Undecided mutants are down to 24% (80% at the start): 57% of them held
+  at every tested point, 32% have hypotheses no small value meets, and 11%
   are untested. What's left is mostly hard: Diophantine variants, geometric
   inequalities, convexity, values for structures with proof fields
   (`Line`). Further gains would come one theorem at a time.

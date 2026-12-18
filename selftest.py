@@ -49,6 +49,10 @@ EXPECTED = {
     "cube_ne_one": ("REVIEW", {"h": "needed", "h2": "needed"}, [], {"conclusion→False": "refuted-by-decide"}),
     # a changed conclusion proved from the original one
     "gg_pos": ("SLACK", {}, ["n→n+1"], {"≤→<": "proved-by-automation"}),
+    # a structure with a proof field gets values
+    "pt_le": ("OK", {"h": "needed"}, ["conclusion→False"]),
+    # values whose proof field failed (`sorry`) are rejected, so a true change holds
+    "ordered_le": ("OK", {}, ["≤→="], {"≤→<": "held"}),
 }
 
 

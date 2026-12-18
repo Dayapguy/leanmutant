@@ -128,3 +128,22 @@ own `0 < gg n`. No tactic sees it alone (`gg` is opaque to them), and the origin
 doesn't carry over, but with the original conclusion as a hypothesis `omega` does. Changing
 the first `0` to `1` is false at `n = 0`. -/
 theorem gg_pos (n : Nat) : 0 < gg n ∧ 0 ≤ gg n := ⟨Nat.succ_pos _, Nat.zero_le _⟩
+
+structure Pt where
+  x : Nat
+  y : Nat
+  hxy : x ≤ y
+
+/-- A structure with a proof field: values `⟨x, y, by decide⟩` for small `x ≤ y`. Without `h`,
+false at `⟨2, 2, _⟩`. -/
+theorem pt_le (p : Pt) (h : p.y ≤ 1) : p.x ≤ 1 := Nat.le_trans p.hxy h
+
+structure Ordered where
+  a : Nat
+  b : Nat
+  h : a < b
+
+/-- `o.a < o.b` (`≤ → <`) is true for every `Ordered`, and no tactic here proves it, so it
+holds at every tested value. A value whose proof field failed (`⟨0, 0, sorry⟩`) would
+"refute" it: such values must be rejected. -/
+theorem ordered_le (o : Ordered) : o.a ≤ o.b := Nat.le_of_lt o.h

@@ -391,17 +391,19 @@ def refuteTactics : List (String × String) :=
   [("decide", "decide"), ("simp", "simp"), ("norm_num", "norm_num"),
    ("grind", "intro h; grind"), ("simp_all", "intro h; simp_all")]
 
-/-- Elaborate each source term (at type `t` if given); skip the ones that fail. -/
+/-- Elaborate each source term (at type `t` if given); skip the ones that fail. Errors are
+not recovered from: a proof field whose tactic fails would otherwise become `sorry`, and
+`⟨0, 0, 0, sorry⟩ : Line` is a value the type doesn't have. -/
 def elabTerms (srcs : List String) (t : Option Expr := none) : MetaM (Array Expr) := do
   let mut out := #[]
   for src in srcs do
     if let .ok stx := Parser.runParserCategory (← getEnv) `term src then
       try
-        let e ← Term.TermElabM.run' (do
+        let e ← Term.TermElabM.run' (Term.withoutErrToSorry do
           let v ← Term.elabTerm stx t
           Term.synthesizeSyntheticMVarsNoPostponing
           instantiateMVars v)
-        unless e.hasMVar do out := out.push e
+        unless e.hasMVar || e.hasSorry || e.hasSyntheticSorry do out := out.push e
       catch _ => pure ()
   return out
 
@@ -437,7 +439,7 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
     return some (ps.toArray.map toExpr)
   -- a type variable (universes are set to 0 first): two small finite types
   if t == mkSort levelOne then
-    return some #[mkApp (mkConst ``Fin) (mkNatLit 2), mkApp (mkConst ``Fin) (mkNatLit 3)]
+    return some ((#[2, 3, 4] : Array Nat).map fun k => mkApp (mkConst ``Fin) (mkNatLit k))
   -- `Fin k` for a known `k`: its first 4 elements (none for `Fin 0`)
   if t.isAppOfArity ``Fin 1 then
     let some k ← evalNat t.appArg! | return none
@@ -454,7 +456,9 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
     -- below 3 the swap, the rotation and its inverse coincide (or are the identity)
     let srcs := [s!"(1 : Equiv.Perm (Fin {k}))", s!"Equiv.swap (0 : Fin {k}) {k - 1}",
       s!"finRotate {k}", s!"(finRotate {k}).symm"]
-    let vs ← elabTerms (srcs.take (if k ≤ 1 then 1 else if k == 2 then 2 else 4)) t
+    -- from 4 on, also a permutation that is not a cycle: two disjoint swaps
+    let srcs := if k == 4 then srcs ++ ["Equiv.swap (0 : Fin 4) 3 * Equiv.swap 1 2"] else srcs
+    let vs ← elabTerms (srcs.take (if k ≤ 1 then 1 else if k == 2 then 2 else 5)) t
     return if vs.isEmpty then none else some vs
   -- finite sets (Mathlib) of a covered type: ∅, {a}, {b}, {a, b}, {a, b, c}
   if t.isAppOfArity `Finset 1 then
@@ -500,6 +504,36 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
       else ["∅", "Set.univ"]
     let vs ← elabTerms srcs t
     return if vs.isEmpty then none else some vs
+  -- a structure whose fields are numbers and proofs (`Line`: `a b c : ℝ` and
+  -- `a ^ 2 + b ^ 2 ≠ 0`): small numbers, proofs by `decide`/`norm_num`, those that elaborate
+  if let some sn := t.constName? then
+    let env ← getEnv
+    if isStructure env sn && !isClass env sn then
+      let kinds? ← forallTelescope (getStructureCtor env sn).type fun xs _ => xs.mapM fun x => do
+        let ty ← inferType x
+        if ← isProp ty then return some none
+        if ty.isConstOf ``Nat then return some (some ["0", "1", "2"])
+        if ty.isConstOf ``Int || isField ty then return some (some ["0", "1", "-1"])
+        return none
+      if kinds?.all Option.isSome then
+        let kinds := kinds?.map (·.get!)
+        let nNum := (kinds.filter Option.isSome).size
+        if 0 < nNum && nNum ≤ 4 then
+          -- index tuples, smallest sum first
+          let tuples := (List.range (3 ^ nNum)).map (fun i => (List.range nNum).map fun j => i / 3 ^ j % 3)
+          let tuples := (tuples.toArray.qsort fun a b => a.sum < b.sum).toList.take 16
+          let prf := if (← parseTactic? "norm_num").isSome then "by first | decide | norm_num"
+            else "by decide"
+          let srcs := tuples.map fun tu => Id.run do
+            let mut parts := #[]
+            let mut j := 0
+            for k in kinds do
+              match k with
+              | some vals => parts := parts.push vals[tu[j]!]!; j := j + 1
+              | none => parts := parts.push prf
+            return s!"⟨{", ".intercalate parts.toList}⟩"
+          let vs ← elabTerms srcs t
+          return if vs.isEmpty then none else some (vs.extract 0 6)
   -- a type defined as another one (`Matrix m n α := m → n → α`, `Set α := α → Prop`):
   -- unfold the head definition once and try again
   if let some t' ← (try unfoldDefinition? t catch _ => pure none) then
