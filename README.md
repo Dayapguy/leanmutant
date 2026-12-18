@@ -333,8 +333,9 @@ for `∀`), and tactic proofs at a point.
   one of `r`, `−r` is negative). Without the trichotomy, it is false at
   `S = ∅`. Proving the hypotheses at `S = {x | 0 < x}` takes `positivity`
   and a case split on the sign of `r`. Closure under `+` stays undecided:
-  without it, the statement is probably still false, but the
-  counterexample is not a simple set.
+  without it the statement is false, but the counterexample is not a
+  simple set (the nonzero `r` whose sign, flipped once per factor 2 in `r`,
+  is positive: closed under `×`, one of `r`, `−r` in it, and `2` is not).
 - `putnam_1962_b2`: `∃ f, …` → `∀ f, …` is refuted at `f = fun _ => ∅`
   (`∅ ⊂ ∅` is false).
 - `count_add_le_card`: `≤` → `=` is refuted at `P = {(0, 0)}`, a point
