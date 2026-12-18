@@ -89,9 +89,10 @@ theorem no_other_root : ¬∃ x : Nat, x * x = 4 ∧ x ≠ 2 := by
   omega
 
 /-- A `∀` hypothesis no value defines: it fails for every constant function (a real
-counterexample, at `n = 0`) and holds for `id`, but only checked for small `n`. So
-`conclusion → False` is refuted at `f = id` by a bounded check, labelled as not a proof;
-without `hf`, `f 0 < f 2` is false at `f = 0` for real. `f 0 < f 3` also follows: REVIEW. -/
+counterexample, at `n = 0`) and holds for `id`, which `grind` proves. So
+`conclusion → False` is refuted at `f = id` (without `grind`, by a bounded check labelled
+as not a proof); without `hf`, `f 0 < f 2` is false at `f = 0`. `f 0 < f 3` also
+follows: REVIEW. -/
 theorem strict_mono_step (f : Nat → Nat) (hf : ∀ n, f n < f (n + 1)) : f 0 < f 2 :=
   Nat.lt_trans (hf 0) (hf 1)
 

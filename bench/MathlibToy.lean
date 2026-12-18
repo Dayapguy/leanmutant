@@ -53,8 +53,8 @@ theorem mat_def (A : Matrix (Fin 2) (Fin 2) ℤ) (hA : ∀ i j, A i j = if i = j
 
 /-- REVIEW (`f 1 < f 4` follows too), `hf` needed (false at `f = 0` without it). `StrictMonoOn`
 is unfolded to `∀ a ∈ Set.Ici 1, ∀ b ∈ Set.Ici 1, a < b → f a < f b` and checked for
-`a, b < 10`: it holds there at `f = id`, so `conclusion → False` is refuted by a bounded check,
-labelled as not a proof. -/
+`a, b < 10`. At `f = id` a tactic proves it outright, so `conclusion → False` is refuted by a
+proof (before tactic proofs were tried, by a bounded check labelled as not a proof). -/
 theorem mono_on (f : ℕ → ℕ) (hf : StrictMonoOn f (Set.Ici 1)) : f 1 < f 3 :=
   hf (by simp) (by simp) (by norm_num)
 
@@ -87,3 +87,19 @@ theorem two_roots (x : ℝ) (h : 1 ≤ x) : 2 ≤ √x + √(x + 1) := by
   have h2 := Real.sqrt_le_sqrt (by linarith : (1 : ℝ) ≤ x + 1)
   simp at h1 h2
   linarith
+
+/-- REVIEW (`3 ∈ S` follows too: `grind` proves it), `hadd` and `h1` needed. Sets are among
+the values (`∅`, `Set.univ`, `{x | 0 < x}`, …). Without `hadd`, false at `S = {1}`; without
+`h1`, false at `S = ∅`, where `hadd` holds vacuously. `conclusion → False` is refuted at
+`S = Set.univ`. -/
+theorem two_mem (S : Set ℚ) (hadd : ∀ a ∈ S, ∀ b ∈ S, a + b ∈ S) (h1 : (1 : ℚ) ∈ S) :
+    (2 : ℚ) ∈ S := by
+  have := hadd 1 h1 1 h1
+  norm_num at this
+  exact this
+
+/-- OK, `h` needed (without it, false at `a = 0`). `1 ≤ a` → `1 = a` is false at `a = 2`,
+where `h` holds with the witness `x = 1`, found by trying small values for `x`. -/
+theorem sq_add_one (a : ℝ) (h : ∃ x : ℝ, x ^ 2 + 1 = a) : 1 ≤ a := by
+  obtain ⟨x, rfl⟩ := h
+  nlinarith [sq_nonneg x]

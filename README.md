@@ -128,7 +128,8 @@ which are the most common, don't crowd out the rest.
    `2 * ·`, `-·` for functions ℝ → ℝ. With Mathlib, also `Fin k` (its first
    4 elements), permutations of `Fin k` (identity, a swap, `finRotate k` and
    its inverse), finite sets of any covered type (∅, {a}, {b}, {a, b},
-   {a, b, c}) and pairs of covered types. A type variable becomes `Fin 2` or
+   {a, b, c}), pairs of covered types, and sets of numbers (∅, `Set.univ`,
+   `{x | 0 < x}`, `{x | x < 0}`, `{x | 0 ≤ x}`, `{0}`, `{1}`). A type variable becomes `Fin 2` or
    `Fin 3`; a type defined as another (`Matrix`, `Set`) is unfolded once.
    Variables are assigned in order, so a later type can depend on an
    earlier value (`i : Fin n`), and instance arguments (`[Fintype α]`,
@@ -164,12 +165,24 @@ which are the most common, don't crowd out the rest.
    a finite set used as a type. A comparison is decided only when the two
    intervals are apart, so equality cases (`√2 · √2 = 2`) stay open. A
    counterexample that relies on it is reported as `refuted-numerically`:
-   reliable, but not a kernel proof.
+   reliable, but not a kernel proof. It also counts explicit finite sets
+   (`Finset.card` of a `filter` of `{a, b, c}`).
+
+   What is still open is taken apart: connectives by their parts, and
+   quantifiers inside the statement by small instances. `∃ x, q x` is true
+   if `q v` is for one of the first six small values `v` (a witness), and
+   `∀ x, q x` is false if one instance is. Set equality `S = T` and `S ⊆ T`
+   are read as `∀ x`. Last, for a statement with a quantifier inside, a few
+   tactics (`positivity`, `linarith`, `grind`, a case split on the sign)
+   are tried on it and on its negation, after unfolding set membership:
+   `∀ a ∈ S, ∀ b ∈ S, a + b ∈ S` at `S = {x | 0 < x}` is true by
+   `positivity`. Both stay kernel-checked.
 
    A hypothesis `∀ n : ℕ, …` that none of these settles (`∀ n, f n > 0` at
    `f = id`) is checked for small `n` only, by `decide` on `∀ n < B, …`
    (B = 20 for one ℕ quantifier, 10 for two, 6 for three, 4 beyond); the
-   head is unfolded first, so `StrictMonoOn f s` counts. Likewise `∃ n : ℕ`
+   head is unfolded first, so `StrictMonoOn f s` counts. This comes after
+   the tactics, which often prove such a hypothesis outright. Likewise `∃ n : ℕ`
    is checked as `∃ n < 20`. A bounded `∀` found false, or a bounded `∃`
    found true, is a real proof. The other way round it is not: a
    counterexample that relies on a `∀` hypothesis checked only below B is
@@ -218,12 +231,12 @@ checks each verdict, hypothesis reading and, for some, which changes must be
 refuted and how undecided ones are sorted. Core Lean only: it runs on a small
 machine. Currently 23/23.
 
-`bench/MathlibToy.lean` holds 16 toy theorems that need Mathlib (reals, ℕ
+`bench/MathlibToy.lean` holds 18 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
 matrix defined entry by entry, `StrictMonoOn`, `IsCycle`, `IsRelPrime`, `√`,
-a hypothesis implied by the others), with the expected verdicts in their
-docstrings. It runs on a VM (`bench/mathlib-toy.sh`); all 16 come out as
-expected.
+a hypothesis implied by the others, a set of rationals, an existential
+hypothesis), with the expected verdicts in their docstrings. It runs on a VM
+(`bench/mathlib-toy.sh`); all 18 come out as expected.
 
 ## Results
 
@@ -290,6 +303,52 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Witnesses, set values and tactic proofs at a point (2026-12-18)
+
+Most of the remaining untested mutants had a hypothesis or conclusion that
+still says something about infinitely many objects once the variables are
+fixed: "every two elements of S add up to an element of S", "there is an
+angle θ such that …". Three additions address them: sets among the values,
+quantifiers evaluated by small instances (witnesses for `∃`, counterexamples
+for `∀`), and tactic proofs at a point.
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| refuted | 198 | 199 | 107 | 115 |
+| undecided | 78 (27%) | **77 (27%)** | 57 (34%) | **49 (29%)** |
+| — held at every tested point | 43 | 49 | 16 | 21 |
+| — hypotheses never met | 20 | 20 | 17 | 19 |
+| — untested | 15 | 8 | 24 | 9 |
+| hypotheses shown needed | 28 / 38 | 28 / 38 | 11 / 22 | 13 / 22 |
+| run time | 32.6 min | 32.8 min | 6.7 min | 7.7 min |
+
+- Over both sets, 126 of 458 mutants (28%) are undecided: 70 held, 39
+  never met, 17 untested. Most of what's left is now likely true (held), not
+  out of reach.
+- `putnam_1962_a6` (a set of rationals closed under `+` and `×`, with the
+  sign trichotomy, is the positives): 7 of its 14 mutants are refuted, and
+  2 of its 3 hypotheses are shown needed. Without closure under `×`, it is
+  false at `S = {x | x < 0}` (sums of negatives are negative, and exactly
+  one of `r`, `−r` is negative). Without the trichotomy, it is false at
+  `S = ∅`. Proving the hypotheses at `S = {x | 0 < x}` takes `positivity`
+  and a case split on the sign of `r`. Closure under `+` stays undecided:
+  without it, the statement is probably still false, but the
+  counterexample is not a simple set.
+- `putnam_1962_b2`: `∃ f, …` → `∀ f, …` is refuted at `f = fun _ => ∅`
+  (`∅ ⊂ ∅` is false).
+- `count_add_le_card`: `≤` → `=` is refuted at `P = {(0, 0)}`, a point
+  that counts as neither side of any line through it. That's the new
+  `Finset.card` evaluation.
+- `exists_halving_angle` and `baseVal_mod_two_pow`: their `∃ θ` and
+  `∃ ds` conclusions now have witnesses at the tested points, so 8 mutants
+  move from untested to held (likely true).
+- Still untested (17): `problem_84734` (7) needs a value for a `Line`,
+  a structure that carries a proof, and `putnam_1962_b3` (8) convexity in
+  the plane.
+- In the core self-test, `grind` now proves `∀ n, f n < f (n + 1)` at
+  `f = id`, so `strict_mono_step`'s `conclusion → False` is refuted by a
+  proof instead of a bounded check.
 
 ### Numerical evaluation and implied hypotheses (2026-12-18)
 
@@ -666,12 +725,12 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are down to 29%: 44% of them held at every tested
-  point (likely true, so they need proving, not more values), 27% have
-  hypotheses no small value meets, and 29% are untested. The untested ones
-  need a witness (`∃ θ : ℝ`, a line, a list of digits) or a proof about an
-  infinite set (`{r : ℚ | 0 < r}` closed under `+`, a convex set), not an
-  evaluation.
+- Undecided mutants are down to 28%: 56% of them held at every tested
+  point (likely true, so they need proving, not more values), 31% have
+  hypotheses no small value meets, and 13% are untested. The untested ones
+  need values for structures with proof fields (`Line`) or proofs of
+  convexity. The next lever is the held ones: trying harder to prove them
+  (more tactics, more time) would turn "likely true" into "proved".
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.
