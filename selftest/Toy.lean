@@ -12,7 +12,8 @@ theorem needed (n : Nat) (h : 0 < n) : 1 ≤ n := by omega
 /-- The hypotheses contradict each other. -/
 theorem vacuous (n : Nat) (h1 : n < 2) (h2 : n > 5) : n = 100 := by omega
 
-/-- Truncated subtraction: the constant 10 hardly matters. -/
+/-- Truncated subtraction: the constant 10 hardly matters. Without `h`, false at `n = 11`,
+which the search reaches as a neighbour of the statement's own `10`. -/
 theorem truncated (n : Nat) (h : n ≤ 7) : n - 10 = 0 := by omega
 
 /-- Tight, two variables. -/
@@ -74,9 +75,10 @@ theorem sum_def (a b c : Int) (h : a + b + c = 100) (ha : 0 ≤ a) (hb : 0 ≤ b
 theorem ne_zero_fin {n : Nat} [NeZero n] (i : Fin n) : i.val < n := i.isLt
 
 
-/-- The hypothesis holds only beyond the small values (`x > 100`): changes to the conclusion
-that no automation settles stay undecided, marked "hypotheses never met". -/
-theorem beyond_small (x : Nat) (h : 100 < x) : 50 < x := by omega
+/-- The hypothesis holds only beyond the small values and the statement's own numbers ±1
+(`x > 2000`; numbers above 1000 get no neighbours): changes to the conclusion that no
+automation settles stay undecided, marked "hypotheses never met". -/
+theorem beyond_small (x : Nat) (h : 2000 < x) : 1500 < x := by omega
 
 /-- A negated existential: the search tests it as `∀ x, x * x = 4 → ¬x ≠ 2`, so the change
 `x ≠ 2` → `x = 2` is refuted at `x = 2`. Changing `4` to `3` or `5` keeps it true (neither is a
@@ -103,3 +105,26 @@ proof fails without it; `apply implied_hyp` with `omega` for `0 < n` proves the 
 Weakening `h2` to `0 ≤ n` is proved the same way. -/
 theorem implied_hyp (n : Nat) (h1 : 2 < n) (h2 : 0 < n) : 0 < sqr n ∧ 2 < n :=
   ⟨Nat.mul_pos h2 h2, h1⟩
+
+/-- `d < 11` instead of `d < 10` is false at `d = 10`, beyond the usual values 0–8: the
+search also tries the statement's own numbers ±1. So `h` is needed too (false at `d = 10`
+without it). -/
+theorem below_ten (d : Nat) (h : d < 10) : d ≤ 9 := by omega
+
+/-- `n` is defined by `h` from `a`, which comes after it, so the search assigns `a` first and
+builds `n`. The hypotheses are first met at `a = 3, n = 27`, where `conclusion → False`
+is refuted. REVIEW: the proof also works with `2 ≤ a` (`8 ≠ 1`). -/
+theorem cube_ne_one (n a : Nat) (h : n = a * a * a) (h2 : 2 < a) : n ≠ 1 := by
+  subst h
+  intro h1
+  have := Nat.mul_le_mul (Nat.mul_le_mul h2 h2) h2
+  rw [h1] at this
+  exact absurd this (by decide)
+
+def gg (n : Nat) : Nat := n * n + 1
+
+/-- SLACK: `1 ≤ gg n` (and `0 < gg n`) in place of `0 ≤ gg n` follow from the conclusion's
+own `0 < gg n`. No tactic sees it alone (`gg` is opaque to them), and the original proof
+doesn't carry over, but with the original conclusion as a hypothesis `omega` does. Changing
+the first `0` to `1` is false at `n = 0`. -/
+theorem gg_pos (n : Nat) : 0 < gg n ∧ 0 ≤ gg n := ⟨Nat.succ_pos _, Nat.zero_le _⟩

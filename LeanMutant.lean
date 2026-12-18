@@ -1181,6 +1181,27 @@ partial def openNegations (e : Expr) : MetaM Expr :=
       return ← mkForallFVars xs (← openNegations (.forallE `h a (mkNot b) .default))
     return e
 
+/-- The natural-number literals in an expression. -/
+partial def natLits (e : Expr) (acc : Array Nat := #[]) : Array Nat :=
+  match e with
+  | .lit (.natVal n) => if acc.contains n then acc else acc.push n
+  | .app f a => natLits a (natLits f acc)
+  | .lam _ t b _ | .forallE _ t b _ => natLits b (natLits t acc)
+  | .letE _ t v b _ => natLits b (natLits v (natLits t acc))
+  | .mdata _ b | .proj _ _ b => natLits b acc
+  | _ => acc
+
+/-- Values next to the statement's own numbers (`9, 10, 11` for a `10` in it), beyond the
+usual small values: the boundary where `d < 10` and `d < 11` part ways. -/
+def boundaryValues (m t : Expr) : Array Expr :=
+  let isNat := t.isConstOf ``Nat
+  if !isNat && !t.isConstOf ``Int then #[] else
+  let lo := if isNat then 9 else 5
+  let ns := (natLits m).filter (fun n => 8 ≤ n && n ≤ 1000) |>.qsort (· < ·)
+  let ks := ns.foldl (fun acc n => [n - 1, n, n + 1].foldl
+    (fun acc k => if k ≥ lo && !acc.contains k then acc.push k else acc) acc) #[]
+  (ks.extract 0 9).map fun k => if isNat then mkNatLit k else toExpr (k : Int)
+
 /-- A counterexample at small values, checked by `decide` or `norm_num` (Mathlib):
 values for every variable (ℕ, ℤ, ℚ, ℝ, Bool, Prop, lists, options, `Fin k`, permutations
 of `Fin k`, finite sets, pairs, simple functions; a type variable becomes `Fin 2` or
@@ -1211,6 +1232,17 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
     let fieldVar ← free.anyM fun x => return isField (← instantiateMVars (← inferType x))
     let cap := if fieldVar then 300 else 600
     let defs ← hypDefinitions data hyps
+    -- a variable that a hypothesis defines from later ones (`n = a ^ 2 + b ^ 2` with `n`
+    -- first) moves after them, unless another variable's type mentions it
+    for (v, e) in defs do
+      let some i := data.findIdx? (·.fvarId! == v) | continue
+      let some j := (List.range data.size).reverse.find? (fun k => e.containsFVar data[k]!.fvarId!)
+        | continue
+      if j ≤ i then continue
+      if ← data.anyM (fun y => return (← inferType y).containsFVar v) then continue
+      let x := data[i]!
+      let (pre, post) := (data.toList.filter (· != x)).splitAt j
+      data := (pre ++ [x] ++ post).toArray
     -- each value carries its index in its list; assignments are tried smallest index
     -- sum first, so every variable gets small values before any gets large ones
     let mut cache : Array (Expr × Option (Array Expr)) := #[]
@@ -1239,7 +1271,7 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
         let vs? ← match cache.find? (·.1 == t) with
           | some (_, vs?) => pure vs?
           | none => do
-            let vs? ← smallValues t
+            let vs? := (← smallValues t).map (· ++ boundaryValues m t)
             cache := cache.push (t, vs?)
             pure vs?
         let some vs := vs? | noValues := some t; continue
@@ -1317,6 +1349,23 @@ def impliedTactic (thm : Name) : MetaM (Option Syntax) := do
   if alts.isEmpty then return none
   parseTactic? s!"(intros; apply @{thm} <;> first | {" | ".intercalate alts})"
 
+/-- Tactics for a changed conclusion once the original conclusion is a hypothesis. -/
+def fromOriginalBattery : List (String × String) :=
+  [("omega", "omega"), ("linarith", "linarith"), ("nlinarith", "nlinarith"),
+   ("simp_all", "simp_all"), ("simp_all [Finset.sum_range_succ]", "simp_all [Finset.sum_range_succ]"),
+   ("grind", "grind")]
+
+/-- `∀ xs, C xs → C' xs`, where `C' xs` is the mutant's conclusion and `C xs` the theorem
+applied to the same variables (it must type-check: same hypotheses). Proving it proves the
+mutant, since the theorem gives `C xs`. -/
+def fromOriginalGoal (thm : Name) (mutant : Expr) : MetaM (Option Expr) := do
+  let ci ← getConstInfo thm
+  forallTelescope mutant fun xs mc => do
+    let app := mkAppN (mkConst thm (ci.levelParams.map Level.param)) xs
+    unless ← (try isTypeCorrect app catch _ => pure false) do return none
+    let c ← inferType app
+    return some (← mkForallFVars xs (← mkArrow c mc))
+
 def judge (thm : Name) (replay? : Option Replay) (replayHb : Nat) (m : Mutant) :
     TermElabM MutResult := do
   let t0 ← IO.monoMsNow
@@ -1348,6 +1397,12 @@ def judge (thm : Name) (replay? : Option Replay) (replayHb : Nat) (m : Mutant) :
     return none
   if let some t := refuted then
     return ← fin { base with result := "refuted-by-automation", method := t }
+  -- still open: a changed conclusion may follow from the original one
+  if c.site == "conclusion" then
+    if let some g ← fromOriginalGoal thm c.expr then
+      if let some t ← withBudget (tryAutomationWith fromOriginalBattery g) then
+        return ← fin { base with result := "proved-by-automation",
+                                 method := s!"from the original conclusion, by {t}" }
   fin base
 
 /-- `#leanmut T` or `#leanmut T heartbeats`: mutate `T` and print one

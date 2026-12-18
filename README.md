@@ -129,7 +129,9 @@ which are the most common, don't crowd out the rest.
    4 elements), permutations of `Fin k` (identity, a swap, `finRotate k` and
    its inverse), finite sets of any covered type (∅, {a}, {b}, {a, b},
    {a, b, c}), pairs of covered types, and sets of numbers (∅, `Set.univ`,
-   `{x | 0 < x}`, `{x | x < 0}`, `{x | 0 ≤ x}`, `{0}`, `{1}`). A type variable becomes `Fin 2` or
+   `{x | 0 < x}`, `{x | x < 0}`, `{x | 0 ≤ x}`, `{0}`, `{1}`). ℕ and ℤ also
+   get the neighbours of the statement's own numbers from 8 to 1000 (`9, 10,
+   11` for a `10`), where `d < 10` and `d < 11` part ways. A type variable becomes `Fin 2` or
    `Fin 3`; a type defined as another (`Matrix`, `Set`) is unfolded once.
    Variables are assigned in order, so a later type can depend on an
    earlier value (`i : Fin n`), and instance arguments (`[Fintype α]`,
@@ -141,7 +143,9 @@ which are the most common, don't crowd out the rest.
    Some values are built from the hypotheses instead of guessed: `x = e`
    gives `x := e`, `∀ i j, A i j = e` gives `A := fun i j => e`, and
    `a + b + c = 3` gives `c := 3 - (a + b)`, once the other variables have
-   values. These are only candidates; the hypotheses are still checked.
+   values. A variable defined from later ones (`n = a ^ 2 + b ^ 2` with `n`
+   first) is assigned after them. These are only candidates; the hypotheses
+   are still checked.
 
    A counterexample is one where every hypothesis is shown true and the
    conclusion false by `decide`, `intros; rfl` (for a hypothesis a value was
@@ -204,12 +208,17 @@ which are the most common, don't crowd out the rest.
    conclusion can't be refuted by testing.
 4. Automation on the negation: `decide`, `simp`, `norm_num`, `grind`,
    `simp_all`.
-5. Random testing with Plausible, for mutants still undecided, when the
+5. For a changed conclusion still undecided: the original conclusion, at
+   the same variables, as a hypothesis, then `omega`, `linarith`,
+   `nlinarith`, `simp_all` (also with `Finset.sum_range_succ`) and `grind`.
+   This proves changes that follow from the theorem by a little arithmetic:
+   `∑ k ∈ range (n + 2), …` adds a term `n.choose (n + 1) * … = 0`.
+6. Random testing with Plausible, for mutants still undecided, when the
    project has Plausible (Mathlib does). It runs in separate Lean processes
    through leanaudit's crash-safe runner. Its counterexamples are not
    kernel-checked and are labelled so.
 
-Every proof found in steps 1, 2 and 4 is checked by the kernel (leanaudit's
+Every proof found in steps 1, 2, 4 and 5 is checked by the kernel (leanaudit's
 `closesBy`), together with any auxiliary lemmas it created.
 
 ## Self-test
@@ -218,7 +227,7 @@ Every proof found in steps 1, 2 and 4 is checked by the kernel (leanaudit's
 python selftest.py
 ```
 
-Runs leanmutant on `selftest/Toy.lean`, 23 core-Lean theorems with known
+Runs leanmutant on `selftest/Toy.lean`, 26 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
@@ -226,10 +235,12 @@ in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis, a
 type variable, a `Fin n` that depends on `n`, a function and a sum defined by
 a hypothesis, an instance on a variable, a hypothesis that only large values
 meet, a negated existential, a `∀` hypothesis checked up to a bound, a
-hypothesis implied by another), and
+hypothesis implied by another, a boundary just above the small values, a
+variable defined from later ones, a conclusion change that follows from the
+original conclusion), and
 checks each verdict, hypothesis reading and, for some, which changes must be
 refuted and how undecided ones are sorted. Core Lean only: it runs on a small
-machine. Currently 23/23.
+machine. Currently 26/26.
 
 `bench/MathlibToy.lean` holds 18 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
@@ -303,6 +314,49 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Held mutants: boundary values, variable order, the original conclusion (2026-12-18)
+
+70 mutants held at every tested point. Looking at them, a few were false
+just beyond the values tried, and a few were true by a little arithmetic on
+top of the theorem itself. Three changes address those: the neighbours of
+the statement's own numbers as values, variables defined from later ones
+assigned after them, and the original conclusion as a hypothesis for a
+changed conclusion.
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| proved | 14 | 14 | 4 | 9 |
+| refuted | 199 | 208 | 115 | 115 |
+| undecided | 77 (27%) | **68 (23%)** | 49 (29%) | **44 (26%)** |
+| — held at every tested point | 49 | 42 | 21 | 16 |
+| — hypotheses never met | 20 | 18 | 19 | 19 |
+| — untested | 8 | 8 | 9 | 9 |
+| verdicts | 4 SLACK | 4 SLACK | all OK | 2 REVIEW |
+| run time | 32.8 min | 32.7 min | 7.7 min | 7.7 min |
+
+- Over both sets, 112 of 458 mutants (24%) are undecided: 58 held, 37
+  never met, 17 untested.
+- Boundary values: `valid_cons` weakens `d < 10` to `d < 11` or `d ≤ 10`;
+  both are false at `d = 10` (not a digit). In the three copies of
+  `problem_414270` (`x ^ 5 + 31 = y ^ 2` has no solution), `y ^ 2` → `y ^ 1`
+  is false at `x = 1, y = 32`, a neighbour of the statement's `31`. The
+  same change in the hypothesis of two lemmas that assume a solution
+  (`x_mod_four_eq_one`, `neg_one_square_mod`) is refuted at `y = 31` and
+  `y = 32`: the changed hypothesis is met there and the conclusion fails.
+- Variable order: `odd_sum_sq_mod_four` (`n = a ^ 2 + b ^ 2`, `n` odd, so
+  `n % 4 = 1`) with `a ^ 3` is false at `n = 27`, now that `n` is built from
+  `a = 3, b = 0`.
+- From the original conclusion: two lemmas of `putnam_1962_a5` become
+  **REVIEW**. `∑ k ∈ range (n + 1), n.choose k * k = n * 2 ^ (n - 1)` still
+  holds over `range (n + 2)`, because the added term has `n.choose (n + 1) =
+  0`. That's harmless, and the report says what it is: the conclusion still
+  holds after the change.
+- The held mutants left are mostly true but hard (`problem_414270`'s
+  variants are Diophantine equations, `problem_548489`'s `^ 4` needs
+  Euler's inequality `R ≥ 2r`), or false only at values the search lacks
+  (a permutation of `Fin 4` that is not a cycle, for
+  `perm_eq_one_or_of_isCycle` without `IsCycle`).
 
 ### Witnesses, set values and tactic proofs at a point (2026-12-18)
 
@@ -726,12 +780,11 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are down to 28%: 56% of them held at every tested
-  point (likely true, so they need proving, not more values), 31% have
-  hypotheses no small value meets, and 13% are untested. The untested ones
-  need values for structures with proof fields (`Line`) or proofs of
-  convexity. The next lever is the held ones: trying harder to prove them
-  (more tactics, more time) would turn "likely true" into "proved".
+- Undecided mutants are down to 24% (80% at the start): 52% of them held
+  at every tested point, 33% have hypotheses no small value meets, and 15%
+  are untested. What's left is mostly hard: Diophantine variants, geometric
+  inequalities, convexity, values for structures with proof fields
+  (`Line`). Further gains would come one theorem at a time.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.

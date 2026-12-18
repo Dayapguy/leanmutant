@@ -19,8 +19,8 @@ EXPECTED = {
     "used_not_needed": ("SLACK", {"h": "not needed"}),
     "needed": ("OK", {"h": "needed"}),
     "vacuous": ("FLAG", {"h1": "needed", "h2": "needed"}),
-    # the counterexample n = 11 is beyond the small-value search; Plausible (Mathlib) finds it
-    "truncated": ("SLACK", {"h": "unknown"}, [], {"drop hypothesis": "held"}),
+    # the counterexample n = 11 is a neighbour of the statement's own 10
+    "truncated": ("SLACK", {"h": "needed"}, [], {"drop hypothesis": "refuted-by-decide"}),
     "tight": ("OK", {"h": "needed"}),
     "term_mode": ("SLACK", {"hp": "needed", "hq": "not needed"}),
     "exists_square": ("OK", {}),
@@ -43,6 +43,12 @@ EXPECTED = {
     "strict_mono_step": ("REVIEW", {"hf": "needed"}, [], {"conclusion→False": "refuted-by-decide"}),
     # `h2` is implied by `h1`: the theorem itself, with `omega` for `0 < n`
     "implied_hyp": ("SLACK", {"h1": "needed", "h2": "not needed"}),
+    # boundary values: `d < 11` is false at d = 10
+    "below_ten": ("OK", {"h": "needed"}, [], {"n→n+1": "refuted-by-decide"}),
+    # `n` is built from `a`, assigned first
+    "cube_ne_one": ("REVIEW", {"h": "needed", "h2": "needed"}, [], {"conclusion→False": "refuted-by-decide"}),
+    # a changed conclusion proved from the original one
+    "gg_pos": ("SLACK", {}, ["n→n+1"], {"≤→<": "proved-by-automation"}),
 }
 
 
