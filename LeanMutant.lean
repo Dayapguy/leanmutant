@@ -633,11 +633,345 @@ def boundedExists : Expr → Option Expr
     else none
   | _ => none
 
+/-! ### Numerical evaluation
+
+For closed statements about ℝ that no tactic settles at a point (`√` of a non-square,
+`circumradius a b c` unfolded, a sum of real powers): evaluate both sides in exact
+rationals while possible, else in floating-point intervals widened past the rounding
+error, and compare only when the intervals are apart. Lean's conventions are kept:
+`x / 0 = 0`, `√x = 0` for `x ≤ 0`, truncated subtraction on ℕ. Not a kernel proof. -/
+
+/-- A number: exact, or an interval known to contain it. -/
+inductive NVal where
+  | exact (q : Rat)
+  | iv (lo hi : Float)
+
+namespace NVal
+
+def ratToFloat (q : Rat) : Float := Float.ofInt q.num / Float.ofNat q.den
+
+/-- An interval widened by more than the error of the operation that made it. -/
+def mk (lo hi : Float) (rel : Float := 1e-14) (abs : Float := 1e-300) : Option NVal :=
+  if !lo.isFinite || !hi.isFinite || lo > hi then none
+  else some (.iv (lo - lo.abs * rel - abs) (hi + hi.abs * rel + abs))
+
+def bounds : NVal → Option (Float × Float)
+  | exact q =>
+    let f := ratToFloat q
+    if f.isFinite then some (f - f.abs * 1e-14 - 1e-300, f + f.abs * 1e-14 + 1e-300) else none
+  | iv lo hi => some (lo, hi)
+
+def add : NVal → NVal → Option NVal
+  | exact a, exact b => some (exact (a + b))
+  | x, y => do let (a, b) ← x.bounds; let (c, d) ← y.bounds; mk (a + c) (b + d)
+
+def neg : NVal → Option NVal
+  | exact a => some (exact (-a))
+  | iv lo hi => some (iv (-hi) (-lo))
+
+def sub (x y : NVal) : Option NVal := do add x (← neg y)
+
+def mul : NVal → NVal → Option NVal
+  | exact a, exact b => some (exact (a * b))
+  | x, y => do
+    let (a, b) ← x.bounds; let (c, d) ← y.bounds
+    let ps := [a * c, a * d, b * c, b * d]
+    mk (ps.foldl min (a * c)) (ps.foldl max (a * c))
+
+/-- `x / y`, with `x / 0 = 0`. -/
+def div (x y : NVal) : Option NVal :=
+  match x, y with
+  | exact a, exact b => some (exact (if b == 0 then 0 else a / b))
+  | _, _ => do
+    if let exact q := y then if q == 0 then return exact 0
+    let (c, d) ← y.bounds
+    if c ≤ 0 && 0 ≤ d then none else mul x (← mk (1 / d) (1 / c))
+
+def abs : NVal → Option NVal
+  | exact a => some (exact (if a < 0 then -a else a))
+  | iv lo hi => if lo ≥ 0 then some (iv lo hi) else if hi ≤ 0 then some (iv (-hi) (-lo))
+      else some (iv 0 (max (-lo) hi))
+
+def npow (x : NVal) (k : Nat) : Option NVal := do
+  if k > 256 then none
+  let x ← if k % 2 == 0 then x.abs else pure x
+  let mut r : NVal := exact 1
+  for _ in [0:k] do r ← mul r x
+  return r
+
+def zpow (x : NVal) (k : Int) : Option NVal := do
+  let r ← npow x k.natAbs
+  if k ≥ 0 then return r else div (exact 1) r
+
+def sqrt : NVal → Option NVal
+  | exact q =>
+    if q ≤ 0 then some (exact 0) else
+    let n := q.num.toNat
+    let s := Nat.sqrt n
+    let t := Nat.sqrt q.den
+    if s * s == n && t * t == q.den then some (exact ((s : Rat) / (t : Rat))) else do
+      let (a, b) ← (exact q).bounds
+      mk (Float.sqrt (max a 0)) (Float.sqrt b) 1e-12
+  | iv lo hi => if hi ≤ 0 then some (exact 0) else mk (Float.sqrt (max lo 0)) (Float.sqrt hi) 1e-12
+
+def exp (x : NVal) : Option NVal := do
+  if let exact q := x then if q == 0 then return exact 1
+  let (a, b) ← x.bounds; mk (Float.exp a) (Float.exp b) 1e-12
+
+/-- `Real.log x = log |x|`, `log 0 = 0`. -/
+def log (x : NVal) : Option NVal := do
+    if let exact q := x then if q == 0 || q == 1 || q == -1 then return exact 0
+    let (a, b) ← (← x.abs).bounds
+    if a ≤ 0 then none else mk (Float.log a) (Float.log b) 1e-12
+
+/-- `sin`/`cos` move by at most the width of the interval. -/
+def trig (f : Float → Float) (x : NVal) : Option NVal := do
+  let (a, b) ← x.bounds
+  if b - a > 1e-3 then none
+  let m := f ((a + b) / 2)
+  mk (m - (b - a) / 2) (m + (b - a) / 2) 1e-12 1e-15
+
+/-- `x ^ y` for real `y`: an integer `y` is `zpow`; else needs `x > 0` (or `x = 0`). -/
+def rpow (x y : NVal) : Option NVal := do
+  if let exact q := y then
+    if q.den == 1 then return ← zpow x q.num
+  if let exact q := x then
+    if q == 0 then
+      let (c, d) ← y.bounds
+      return ← if c > 0 || d < 0 then some (exact 0) else none
+  let (a, _) ← x.bounds
+  if a ≤ 0 then none
+  exp (← mul y (← log x))
+
+def lt (x y : NVal) : Option Bool :=
+  match x, y with
+  | exact a, exact b => some (a < b)
+  | _, _ => do
+    let (a, b) ← x.bounds; let (c, d) ← y.bounds
+    if b < c then some true else if a ≥ d then some false else none
+
+def le (x y : NVal) : Option Bool :=
+  match x, y with
+  | exact a, exact b => some (a ≤ b)
+  | _, _ => do
+    let (a, b) ← x.bounds; let (c, d) ← y.bounds
+    if b ≤ c then some true else if a > d then some false else none
+
+def eq (x y : NVal) : Option Bool :=
+  match x, y with
+  | exact a, exact b => some (a == b)
+  | _, _ => do
+    let (a, b) ← x.bounds; let (c, d) ← y.bounds
+    if b < c || d < a then some false else none
+
+end NVal
+
+/-- How a number type computes: ℕ (truncated `-`, floor `/`), ℤ, or a field (ℚ, ℝ). -/
+inductive NTy | nat | int | field
+  deriving BEq
+
+def nTy? (t : Expr) : Option NTy :=
+  let t := t.consumeMData
+  if t.isConstOf ``Nat then some .nat else if t.isConstOf ``Int then some .int
+  else if t.isConstOf `Real || t.isConstOf ``Rat then some .field else none
+
+def natOf? (v : Option NVal) : Option Nat :=
+  match v with
+  | some (.exact q) => if q.den == 1 && q.num ≥ 0 then some q.num.toNat else none
+  | _ => none
+
+def intOf? (v : Option NVal) : Option Int :=
+  match v with
+  | some (.exact q) => if q.den == 1 then some q.num else none
+  | _ => none
+
+/-- The value of a closed ℕ, ℤ, ℚ or ℝ term, unfolding definitions as needed. -/
+partial def numEval (fuel : Nat) (e : Expr) : MetaM (Option NVal) := do
+  if fuel == 0 then return none
+  let ev := numEval (fuel - 1)
+  let e := e.consumeMData
+  if let .lit (.natVal n) := e then return some (.exact n)
+  if let .letE _ _ v b _ := e then return ← ev (b.instantiate1 v)
+  let e := e.headBeta
+  let args := e.getAppArgs
+  let some c := e.getAppFn.constName? | return none
+  let ev2 (f : NVal → NVal → Option NVal) : MetaM (Option NVal) := do
+    let some x ← ev args[4]! | return none
+    let some y ← ev args[5]! | return none
+    return f x y
+  match c, args.size with
+  | ``OfNat.ofNat, 3 => ev args[1]!
+  | ``OfScientific.ofScientific, 5 =>
+    let some m := natOf? (← ev args[2]!) | return none
+    let some k := natOf? (← ev args[4]!) | return none
+    if k > 30 then return none
+    let p : Rat := (10 ^ k : Nat)
+    return some (.exact (if args[3]!.isConstOf ``Bool.true then (m : Rat) / p else m * p))
+  | ``Nat.cast, 3 | ``NatCast.natCast, 3 | ``Int.cast, 3 | ``IntCast.intCast, 3
+  | `Rat.cast, 3 | `RatCast.ratCast, 3 => ev args[2]!
+  | ``Int.ofNat, 1 => ev args[0]!
+  | ``Int.negSucc, 1 => return (natOf? (← ev args[0]!)).map fun n => .exact (-(n : Rat) - 1)
+  | ``HAdd.hAdd, 6 => ev2 NVal.add
+  | ``HMul.hMul, 6 => ev2 NVal.mul
+  | ``HSub.hSub, 6 =>
+    if nTy? args[0]! == some .nat then
+      ev2 fun x y => do let d ← NVal.sub x y; if (← NVal.lt d (.exact 0)) then some (.exact 0) else some d
+    else ev2 NVal.sub
+  | ``HDiv.hDiv, 6 => match nTy? args[0]! with
+    | some .field => ev2 NVal.div
+    | some .nat => do
+      let some a := natOf? (← ev args[4]!) | return none
+      let some b := natOf? (← ev args[5]!) | return none
+      return some (.exact (a / b : Nat))
+    | _ => return none
+  | ``HMod.hMod, 6 => do
+    unless nTy? args[0]! == some .nat do return none
+    let some a := natOf? (← ev args[4]!) | return none
+    let some b := natOf? (← ev args[5]!) | return none
+    return some (.exact (a % b : Nat))
+  | ``HPow.hPow, 6 => do
+    let some x ← ev args[4]! | return none
+    match nTy? args[1]! with
+    | some .nat => return (natOf? (← ev args[5]!)).bind (NVal.npow x)
+    | some .int => return (intOf? (← ev args[5]!)).bind (NVal.zpow x)
+    | some .field => return (← ev args[5]!).bind (NVal.rpow x)
+    | none => return none
+  | ``Neg.neg, 3 => return (← ev args[2]!).bind NVal.neg
+  | ``Inv.inv, 3 => return (← ev args[2]!).bind (NVal.div (.exact 1))
+  | ``Max.max, 4 => do
+    let some x ← ev args[2]! | return none
+    let some y ← ev args[3]! | return none
+    return (NVal.le x y).map fun b => if b then y else x
+  | ``Min.min, 4 => do
+    let some x ← ev args[2]! | return none
+    let some y ← ev args[3]! | return none
+    return (NVal.le x y).map fun b => if b then x else y
+  | `abs, _ => return (← ev args.back!).bind NVal.abs
+  | `Real.sqrt, 1 => return (← ev args[0]!).bind NVal.sqrt
+  | `Real.exp, 1 => return (← ev args[0]!).bind NVal.exp
+  | `Real.log, 1 => return (← ev args[0]!).bind NVal.log
+  | `Real.sin, 1 => return (← ev args[0]!).bind (NVal.trig Float.sin)
+  | `Real.cos, 1 => return (← ev args[0]!).bind (NVal.trig Float.cos)
+  | `Real.pi, 0 => return NVal.mk 3.141592653589793 3.141592653589793 1e-15
+  | ``Subtype.val, 3 =>
+    let x := args[2]!.consumeMData
+    if x.isAppOfArity ``Subtype.mk 4 then ev x.appFn!.appArg! else unfold e
+  | ``Fin.val, 2 =>
+    let x := args[1]!.consumeMData
+    if x.isAppOfArity ``Fin.mk 3 then ev x.appFn!.appArg! else unfold e
+  | `Finset.sum, 5 | `Finset.prod, 5 => do
+    let some xs ← finsetElems args[3]! | return none
+    let mut acc : NVal := .exact (if c == `Finset.sum then 0 else 1)
+    for x in xs do
+      let some v ← ev (mkApp args[4]! x).headBeta | return none
+      let some a := (if c == `Finset.sum then NVal.add else NVal.mul) acc v | return none
+      acc := a
+    return some acc
+  | _, _ => unfold e
+where
+  unfold (e : Expr) : MetaM (Option NVal) := do
+    let some e' ← (try unfoldDefinition? e catch _ => pure none) | return none
+    numEval (fuel - 1) e'
+  /-- The elements of a finite set of numbers, as terms: `range`, intervals, and `univ`
+  of `Fin n` or of a finite set seen as a type. -/
+  finsetElems (s : Expr) : MetaM (Option (Array Expr)) := do
+    let s := s.consumeMData.headBeta
+    let args := s.getAppArgs
+    let some c := s.getAppFn.constName? | return none
+    let elem (t : NTy) (k : Int) : Expr :=
+      if t == .nat then mkRawNatLit k.toNat
+      else if k ≥ 0 then mkApp (mkConst ``Int.ofNat) (mkRawNatLit k.toNat)
+      else mkApp (mkConst ``Int.negSucc) (mkRawNatLit (-k - 1).toNat)
+    let ints (lo hi : Int) (t : NTy) : Option (Array Expr) :=
+      if hi - lo > 500 then none else
+      let n : Nat := (hi - lo + 1).toNat
+      some ((List.range n).toArray.map fun (i : Nat) => elem t (lo + (i : Int)))
+    match c, args.size with
+    | `Finset.range, 1 => do
+      let some n := natOf? (← numEval (fuel - 1) args[0]!) | return none
+      return ints 0 ((n : Int) - 1) .nat
+    | `Finset.Icc, 5 | `Finset.Ico, 5 | `Finset.Ioc, 5 | `Finset.Ioo, 5 => do
+      let some t := nTy? args[0]! | return none
+      if t == .field then return none
+      let some lo := intOf? (← numEval (fuel - 1) args[3]!) | return none
+      let some hi := intOf? (← numEval (fuel - 1) args[4]!) | return none
+      let lo := if c == `Finset.Ioc || c == `Finset.Ioo then lo + 1 else lo
+      let hi := if c == `Finset.Ico || c == `Finset.Ioo then hi - 1 else hi
+      return ints lo hi t
+    | `Finset.univ, 2 =>
+      let t := args[0]!.consumeMData
+      if t.isAppOfArity ``Fin 1 then
+        let some n := natOf? (← numEval (fuel - 1) t.appArg!) | return none
+        return (ints 0 ((n : Int) - 1) .nat).map (·.map fun k =>
+          mkApp3 (mkConst ``Fin.mk) t.appArg! k (mkConst ``True.intro))
+      if t.isAppOfArity ``Subtype 2 then
+        let .lam _ _ body _ := t.appArg!.consumeMData | return none
+        let mem := body.consumeMData
+        unless mem.isAppOf ``Membership.mem do return none
+        let ma := mem.getAppArgs
+        -- the set is the argument that is not the bound variable
+        let some inner := ma.extract (ma.size - 2) ma.size |>.find? (!·.hasLooseBVars) | return none
+        let some xs ← finsetElems inner | return none
+        return some (xs.map fun x =>
+          mkApp4 (mkConst ``Subtype.mk [levelOne]) t.appFn!.appArg! t.appArg! x (mkConst ``True.intro))
+      return none
+    | _, _ => return none
+
+/-- Truth value of a closed statement about ℕ, ℤ, ℚ or ℝ by `numEval`. -/
+partial def numProp (fuel : Nat) (p : Expr) : MetaM (Option Bool) := do
+  if fuel == 0 then return none
+  let p := p.consumeMData
+  if let .forallE _ a b _ := p then
+    if b.hasLooseBVars then return none
+    let va ← numProp (fuel - 1) a
+    if va == some false then return some true
+    let vb ← numProp (fuel - 1) b
+    if vb == some true then return some true
+    if va == some true then return vb
+    return none
+  let args := p.getAppArgs
+  let num (t : Expr) (x y : Expr) (f : NVal → NVal → Option Bool) : MetaM (Option Bool) := do
+    if (nTy? t).isNone then return none
+    let some a ← numEval 64 x | return none
+    let some b ← numEval 64 y | return none
+    return f a b
+  let some c := p.getAppFn.constName? | return none
+  match c, args.size with
+  | ``True, 0 => return some true
+  | ``False, 0 => return some false
+  | ``Not, 1 => return (← numProp (fuel - 1) args[0]!).map (!·)
+  | ``And, 2 => do
+    let a ← numProp (fuel - 1) args[0]!
+    if a == some false then return some false
+    let b ← numProp (fuel - 1) args[1]!
+    if b == some false then return some false
+    return if a == some true && b == some true then some true else none
+  | ``Or, 2 => do
+    let a ← numProp (fuel - 1) args[0]!
+    if a == some true then return some true
+    let b ← numProp (fuel - 1) args[1]!
+    if b == some true then return some true
+    return if a == some false && b == some false then some false else none
+  | ``Iff, 2 => do
+    let some a ← numProp (fuel - 1) args[0]! | return none
+    let some b ← numProp (fuel - 1) args[1]! | return none
+    return some (a == b)
+  | ``LT.lt, 4 => num args[0]! args[2]! args[3]! NVal.lt
+  | ``LE.le, 4 => num args[0]! args[2]! args[3]! NVal.le
+  | ``GT.gt, 4 => num args[0]! args[3]! args[2]! NVal.lt
+  | ``GE.ge, 4 => num args[0]! args[3]! args[2]! NVal.le
+  | ``Eq, 3 => num args[0]! args[1]! args[2]! NVal.eq
+  | ``Ne, 3 => return (← num args[0]! args[1]! args[2]! NVal.eq).map (!·)
+  | _, _ =>
+    let some p' ← (try unfoldDefinition? p catch _ => pure none) | return none
+    numProp (fuel - 1) p'
+
 /-- Truth value of a closed statement: `decide` (also after rewriting into decidable form),
 known facts by lemma (`IsCycle`), then `norm_num`, each on it and on its negation and all
-kernel-checked; last, a `∀` or `∃` over ℕ checked up to a bound. The level says what
-decided: 0 `decide` (or a bounded check that is a proof: a `∀`
-found false, an `∃` found true), 1 `norm_num`, 2 a bounded check that is not a proof. -/
+kernel-checked; then numerical evaluation; last, a `∀` or `∃` over ℕ checked up to a
+bound. The level says what decided: 0 `decide` (or a bounded check that is a proof: a `∀`
+found false, an `∃` found true), 1 `norm_num`, 2 a bounded check that is not a proof,
+3 numerical evaluation (reliable, but not a kernel proof). -/
 def evalAt (ev : Evaluators) (p : Expr) : MetaM (Option Bool × Nat) := do
   if let some b ← decideEv ev p then return (some b, 0)
   if p.hasFVar || p.hasMVar then return (none, 0)
@@ -650,6 +984,7 @@ def evalAt (ev : Evaluators) (p : Expr) : MetaM (Option Bool × Nat) := do
   if let some tac := ev.norm then
     if ← closesBy p tac (tacticHeartbeats / 4) then return (some true, 1)
     if ← closesBy (mkNot p) tac (tacticHeartbeats / 4) then return (some false, 1)
+  if let some b ← numProp 32 p then return (some b, 3)
   if let some (q, _) ← boundedForall p then
     if let some b ← decideEv ev q then return (some b, if b then 2 else 0)
   if let some q := boundedExists p then
@@ -761,30 +1096,31 @@ def smallCounterexample (m0 : Expr) : MetaM (Option (String × String) × Search
       if tried ≥ 30 && decided == 0 then return (none, { st with stopped := "nothing decided" })
       st := { st with assignments := st.assignments + 1 }
       let mut ok := true
-      let mut level := 0
+      let mut hypLevels : Array Nat := #[]
       for h in hyps do
         tried := tried + 1
         let (v, l) ← evalAt ev (h.replaceFVars data a)
         if v.isSome then decided := decided + 1
-        level := max level l
+        hypLevels := hypLevels.push l
         -- a hypothesis only seen false by a bounded check is not shown false
-        if v == some false && l < 2 then st := { st with hypsFalse := st.hypsFalse + 1 }
+        if v == some false && l != 2 then st := { st with hypsFalse := st.hypsFalse + 1 }
         if v != some true then ok := false; break
       unless ok do continue
       st := { st with hypsMet := st.hypsMet + 1 }
       tried := tried + 1
       let (v, l) ← evalAt ev (concl.replaceFVars data a)
       if v.isSome then decided := decided + 1
-      if v == some true && l < 2 then st := { st with held := st.held + 1 }
+      if v == some true && l != 2 then st := { st with held := st.held + 1 }
       if v == some false then
         let mut parts := #[]
         for (x, val) in data.zip a do
           unless ← isInst x do
             parts := parts.push s!"{(← x.fvarId!.getUserName).eraseMacroScopes} = {← pp val}"
-        let how := match max level l with
-          | 0 => "decide"
-          | 1 => "norm_num"
-          | _ => "decide, with a `∀ n : ℕ` hypothesis checked only for small n (not a proof)"
+        let levels := hypLevels.push l
+        let how :=
+          if levels.contains 2 then "decide, with a `∀ n : ℕ` hypothesis checked only for small n (not a proof)"
+          else if levels.contains 3 then "numerical evaluation (interval arithmetic, not a kernel proof)"
+          else if levels.contains 1 then "norm_num" else "decide"
         return (some (", ".intercalate parts.toList, how), st)
     return (none, st)
 
@@ -795,7 +1131,8 @@ structure MutResult where
   direction : String
   statement : String
   /-- proved-by-original-proof | proved-by-automation |
-  refuted-by-decide | refuted-by-bounded-check | refuted-by-automation | unknown | error -/
+  refuted-by-decide | refuted-by-bounded-check | refuted-numerically | refuted-by-automation |
+  unknown | error -/
   result : String
   method : String := ""
   counterexample : Option String := none
@@ -804,7 +1141,19 @@ structure MutResult where
   ms : Nat := 0
   deriving ToJson
 
-def judge (replay? : Option Replay) (replayHb : Nat) (m : Mutant) : TermElabM MutResult := do
+/-- Tactics that may derive an original hypothesis from the changed ones. -/
+def deriveTactics : List String := ["assumption", "positivity", "omega", "linarith"]
+
+/-- For a changed hypothesis: `apply` the theorem itself, then derive each of its
+hypotheses from those in context (the changed one may still imply the original, or the
+others may imply it). Kernel-checked like the rest. -/
+def impliedTactic (thm : Name) : MetaM (Option Syntax) := do
+  let alts ← deriveTactics.filterM fun t => return (← parseTactic? t).isSome
+  if alts.isEmpty then return none
+  parseTactic? s!"(intros; apply @{thm} <;> first | {" | ".intercalate alts})"
+
+def judge (thm : Name) (replay? : Option Replay) (replayHb : Nat) (m : Mutant) :
+    TermElabM MutResult := do
   let t0 ← IO.monoMsNow
   let c := m.cand
   let base : MutResult := { id := m.id, op := c.op, site := c.site, direction := c.direction,
@@ -814,11 +1163,17 @@ def judge (replay? : Option Replay) (replayHb : Nat) (m : Mutant) : TermElabM Mu
     let tac ← replayTactic r c.dropIdx
     if ← closesBy c.expr tac replayHb then
       return ← fin { base with result := "proved-by-original-proof" }
+  if c.site.startsWith "hyp" then
+    if let some tac ← impliedTactic thm then
+      if ← withBudget (closesBy c.expr tac (tacticHeartbeats / 2)) then
+        let method := "implied: the other hypotheses give the original one"
+        return ← fin { base with result := "proved-by-automation", method }
   if let some t ← withBudget (tryAutomationWith proveBattery c.expr) then
     return ← fin { base with result := "proved-by-automation", method := t }
   let (cex, stats) ← withBudget (smallCounterexample c.expr)
   if let some (at_, how) := cex then
-    let result := if how.startsWith "decide, with" then "refuted-by-bounded-check" else "refuted-by-decide"
+    let result := if how.startsWith "decide, with" then "refuted-by-bounded-check"
+      else if how.startsWith "numerical" then "refuted-numerically" else "refuted-by-decide"
     return ← fin { base with result, method := how, counterexample := some at_ }
   let base := { base with search := some stats }
   let refuted ← withBudget do
@@ -852,7 +1207,7 @@ syntax (name := leanmutCmd) "#leanmut " ident (ppSpace num)? : command
       if ← liftTermElabM (closesBy ty tac replayHb) then pure (some r, "ok")
       else pure (none, "failed: the re-run proof does not prove the unchanged statement")
   let (muts, illTyped, weaker, equivalent) ← liftTermElabM <| withBudget (factor := 40) (mutantsOf ty)
-  let results ← liftTermElabM <| parallelMap muts (judge replay? replayHb)
+  let results ← liftTermElabM <| parallelMap muts (judge n replay? replayHb)
     (fun m e => { id := m.id, op := m.cand.op, site := m.cand.site, direction := m.cand.direction,
                   statement := "", result := "error", method := truncate e 300 })
   let hyps ← liftTermElabM <| forallTelescope ty fun xs _ => do

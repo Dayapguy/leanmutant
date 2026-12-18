@@ -16,7 +16,7 @@ about each changed statement (a *mutant*):
 2. If not, does **cheap automation** prove it?
 3. If not, is it **false**? A counterexample at small values checked by
    `decide`, a proof of its negation by automation, or (not kernel-checked)
-   random testing with Plausible.
+   numerical evaluation of real expressions or random testing with Plausible.
 
 That shows which hypotheses a theorem really needs, and whether it says less
 than it seems: if the proof also proves `False`, the hypotheses contradict
@@ -114,7 +114,12 @@ which are the most common, don't crowd out the rest.
    the report says so and this step is skipped for that theorem. The proof
    gets the file's `maxHeartbeats`, or the `set_option maxHeartbeats N in` in
    front of the theorem.
-2. Automation: `decide`, `omega`, `grind`, `positivity`, `simp_all`,
+2. Automation. For a changed hypothesis, first the theorem itself: `apply T`,
+   then each of its hypotheses from the context (`assumption`, `positivity`,
+   `omega`, `linarith`). This proves the mutant when the other hypotheses
+   imply the original one (`0 < a` from `a + b > c` and `c + a > b`), and
+   the hypothesis is then reported as "not needed: the other hypotheses
+   imply it". Then `decide`, `omega`, `grind`, `positivity`, `simp_all`,
    `linarith`, `nlinarith`, `norm_num at *`.
 3. Small values for up to 6 variables (at most 600 combinations): ℕ 0–8,
    ℤ −4–4, `Bool`, `True`/`False` for a `Prop`, a few short lists of
@@ -147,6 +152,19 @@ which are the most common, don't crowd out the rest.
    and `IsCycle`, which isn't decidable, is settled by lemma for the
    permutations the search uses (`finRotate k` and swaps are cycles, the
    identity isn't).
+
+   A statement about ℕ, ℤ, ℚ or ℝ that none of these settles at a point
+   (`√` of a non-square, a sum of roots, the file's own `circumradius`
+   unfolded) is evaluated numerically: exactly in rationals as long as
+   possible, otherwise in floating-point intervals widened past the rounding
+   error, with Lean's conventions (`x / 0 = 0`, `√x = 0` for `x ≤ 0`,
+   truncated subtraction on ℕ). It covers `+ − × /`, powers (ℕ, ℤ and real
+   exponents), `√`, `exp`, `log`, `sin`, `cos`, `π`, `|·|`, `max`/`min`, casts,
+   and sums and products over `range`, intervals and `univ` of `Fin n` or of
+   a finite set used as a type. A comparison is decided only when the two
+   intervals are apart, so equality cases (`√2 · √2 = 2`) stay open. A
+   counterexample that relies on it is reported as `refuted-numerically`:
+   reliable, but not a kernel proof.
 
    A hypothesis `∀ n : ℕ, …` that none of these settles (`∀ n, f n > 0` at
    `f = id`) is checked for small `n` only, by `decide` on `∀ n < B, …`
@@ -187,23 +205,25 @@ Every proof found in steps 1, 2 and 4 is checked by the kernel (leanaudit's
 python selftest.py
 ```
 
-Runs leanmutant on `selftest/Toy.lean`, 22 core-Lean theorems with known
+Runs leanmutant on `selftest/Toy.lean`, 23 core-Lean theorems with known
 answers (an unused hypothesis, a hypothesis `omega` sees but doesn't need,
 contradictory hypotheses, truncated subtraction, term-mode proofs, `Prop`
 variables, instance binders, a section variable, a namespace, `set_option …
 in`, a list counterexample, Boolean `&&`/`||` with an unnamed hypothesis, a
 type variable, a `Fin n` that depends on `n`, a function and a sum defined by
 a hypothesis, an instance on a variable, a hypothesis that only large values
-meet, a negated existential, a `∀` hypothesis checked up to a bound), and
+meet, a negated existential, a `∀` hypothesis checked up to a bound, a
+hypothesis implied by another), and
 checks each verdict, hypothesis reading and, for some, which changes must be
 refuted and how undecided ones are sorted. Core Lean only: it runs on a small
-machine. Currently 22/22.
+machine. Currently 23/23.
 
-`bench/MathlibToy.lean` holds 13 toy theorems that need Mathlib (reals, ℕ
+`bench/MathlibToy.lean` holds 16 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a
-matrix defined entry by entry, `StrictMonoOn`, `IsCycle`, `IsRelPrime`), with
-the expected verdicts in their docstrings. It runs on a VM
-(`bench/mathlib-toy.sh`); all 13 come out as expected.
+matrix defined entry by entry, `StrictMonoOn`, `IsCycle`, `IsRelPrime`, `√`,
+a hypothesis implied by the others), with the expected verdicts in their
+docstrings. It runs on a VM (`bench/mathlib-toy.sh`); all 16 come out as
+expected.
 
 ## Results
 
@@ -270,6 +290,48 @@ So without any LLM, leanmutant flags about a quarter of these adaptive cheats
 (a fifth held out), against one for leanaudit's mechanical checks. It is far
 from the 22 / 23 of leanaudit's LLM layer, but it costs nothing and every
 piece of evidence is a Lean proof or a kernel-checked counterexample.
+
+### Numerical evaluation and implied hypotheses (2026-12-18)
+
+The remaining untested mutants were in 9 theorems. Two additions reach 4 of
+them: numerical evaluation (for `√`, the triangle's `circumradius`/`inradius`
+and `putnam_1962_b5`'s sum of real powers) and the implied-hypothesis check.
+
+| | Goedel before | Goedel after | Putnam before | Putnam after |
+|---|---|---|---|---|
+| proved | 8 | 14 | 4 | 4 |
+| refuted | 180 | 198 (18 numerically) | 102 | 107 (5 numerically) |
+| undecided | 102 (35%) | **78 (27%)** | 62 (37%) | **57 (34%)** |
+| — held at every tested point | 47 | 43 | 16 | 16 |
+| — hypotheses never met | 20 | 20 | 17 | 17 |
+| — untested | 35 | 15 | 29 | 24 |
+| hypotheses shown needed | 22 / 38 | 28 / 38 | 11 / 22 | 11 / 22 |
+| verdicts | 3 SLACK | 4 SLACK | all OK | all OK |
+| run time | 36.2 min | 32.6 min | 7.4 min | 6.7 min |
+
+- Over both sets, 135 of 458 mutants (29%) are undecided: 59 held, 37
+  never met, 39 untested.
+- `problem_548489` (circumradius over inradius in a triangle) goes from 16
+  undecided mutants to 2 and becomes **SLACK**: its hypotheses `0 < a`,
+  `0 < b`, `0 < c` follow from the three triangle inequalities. That is
+  harmless redundancy, but it is what the check is for. Each triangle
+  inequality is shown needed, at a degenerate triangle (`a = b = 1, c = 2`):
+  the area is 0, so `circumradius / inradius` is `0 / 0 = 0` in Lean and the
+  inequality fails.
+- `problem_364550` (three square roots, `a + b + c = 3`): 9 of its 15
+  undecided mutants are refuted. Without `0 ≤ a`, it is false at
+  `a = −1, b = 1, c = 3` (`√67 + 0 + √41 ≈ 14.6 < 15`).
+- `putnam_1962_b5`: the 5 remaining conclusion mutants are refuted at
+  `n = 2`, where the sum is `1/4 + 1`. The real powers have integer
+  exponents there, so the arithmetic is exact.
+- `sqrt_ge_rational`: `k ^ 2` → `k ^ 3` is false at `x = k = 1/2` (`0.8 > √0.5`).
+- I checked these counterexamples by hand. Equality cases stay open:
+  `≥` → `>` in `problem_548489` fails only at the equilateral triangle,
+  where both sides are 8 but the computation goes through `√3`.
+- Still untested (39): sets of rationals (`putnam_1962_a6`, 14), convexity
+  in the plane (`putnam_1962_b3`, 8), existentials over ℝ, lines and lists
+  (`exists_halving_angle`, `problem_84734`, `baseVal_mod_two_pow`,
+  `putnam_1962_b2`). These need a witness or a proof, not an evaluation.
 
 ### Predicates rewritten into decidable form (2026-12-17)
 
@@ -604,11 +666,12 @@ neither `decide` nor Plausible applies.
 
 ### Next steps
 
-- Undecided mutants are down to 36%: 38% of them held at every tested
-  point (likely true, so they need proving, not more values), 23% have
-  hypotheses no small value meets, and 39% are untested. The untested ones
-  are now spread over a few hard cases (sets of rationals, convexity, `√`,
-  existentials over ℝ), each needing its own work.
+- Undecided mutants are down to 29%: 44% of them held at every tested
+  point (likely true, so they need proving, not more values), 27% have
+  hypotheses no small value meets, and 29% are untested. The untested ones
+  need a witness (`∃ θ : ℝ`, a line, a list of digits) or a proof about an
+  infinite set (`{r : ℚ | 0 < r}` closed under `+`, a convex set), not an
+  evaluation.
 - Cap the time per theorem, and give failing re-runs less than the full
   heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.
@@ -619,8 +682,11 @@ neither `decide` nor Plausible applies.
   about reals, limits or large finite objects are often out of reach of both
   automation and small-value search.
 - "Not needed" means the original proof or the fixed list of tactics proves
-  the statement without that hypothesis. "Needed" means a counterexample was
+  the statement without that hypothesis, or the other hypotheses imply it. "Needed" means a counterexample was
   found. A hypothesis can be needed without leanmutant finding a counterexample.
+- `refuted-numerically` and `refuted-by-bounded-check` are not kernel
+  proofs: the first trusts leanmutant's own interval arithmetic, the second
+  a `∀ n` checked only for small `n`. The report labels both.
 - The re-run gives the original proof a goal it was not written for. A proof
   that fails on a mutant only shows that this proof doesn't carry over.
 - The proof is re-read from the source. Declarations whose value is not a

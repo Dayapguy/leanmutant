@@ -41,6 +41,8 @@ EXPECTED = {
     "no_other_root": ("REVIEW", {}, ["≠→=", "∧→∨"]),
     # `f 0 < f 3` follows from `hf` too (`grind` proves it): REVIEW
     "strict_mono_step": ("REVIEW", {"hf": "needed"}, [], {"conclusion→False": "refuted-by-bounded-check"}),
+    # `h2` is implied by `h1`: the theorem itself, with `omega` for `0 < n`
+    "implied_hyp": ("SLACK", {"h1": "needed", "h2": "not needed"}),
 }
 
 

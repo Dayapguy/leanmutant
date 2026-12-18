@@ -66,3 +66,24 @@ theorem cycle_ne_one (ρ : Equiv.Perm (Fin 3)) (h : ρ.IsCycle) : ρ ≠ 1 := h.
 `Nat.Coprime m 2` and decided, so `conclusion → False` is refuted at `m = 1`. -/
 theorem rel_prime_two (m : ℕ) (h : IsRelPrime m 2) : m ≠ 2 := by
   rintro rfl; exact absurd (Nat.coprime_iff_isRelPrime.mpr h) (by decide)
+
+/-- OK, `h` needed: without it, false at `x = -2` (`√(-2) = 0 > -1/2`). Changing `x + 1` to
+`x + 0` is false at `x = 1`; `norm_num` knows `√1 = 1`, so it settles every mutant here. -/
+theorem sqrt_le_half (x : ℝ) (h : 0 ≤ x) : √x ≤ (x + 1) / 2 := by
+  nlinarith [Real.sq_sqrt h, Real.sqrt_nonneg x, sq_nonneg (√x - 1)]
+
+/-- SLACK: `ha` follows from the two triangle inequalities. The proof uses `ha` by name, so
+the re-run proof fails without it, but `apply tri_pos` with `linarith` for `0 < a` proves
+the mutant: `ha` not needed (implied). `hab` and `hca` needed. -/
+theorem tri_pos (a b c : ℝ) (ha : 0 < a) (hab : a + b > c) (hca : c + a > b) :
+    0 < a ∧ c < a + b ∧ b < c + a :=
+  ⟨ha, hab, hca⟩
+
+/-- OK, `h` needed (without it, false at `x = 0`: `0 + 1 < 2`). Changing `2` to `3` is false
+at `x = 1` (`1 + √2 ≈ 2.41`). `norm_num` can compare one root with a number but not a sum
+of roots, so that mutant is refuted numerically. -/
+theorem two_roots (x : ℝ) (h : 1 ≤ x) : 2 ≤ √x + √(x + 1) := by
+  have h1 := Real.sqrt_le_sqrt h
+  have h2 := Real.sqrt_le_sqrt (by linarith : (1 : ℝ) ≤ x + 1)
+  simp at h1 h2
+  linarith

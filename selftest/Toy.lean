@@ -94,3 +94,11 @@ counterexample, at `n = 0`) and holds for `id`, but only checked for small `n`. 
 without `hf`, `f 0 < f 2` is false at `f = 0` for real. `f 0 < f 3` also follows: REVIEW. -/
 theorem strict_mono_step (f : Nat → Nat) (hf : ∀ n, f n < f (n + 1)) : f 0 < f 2 :=
   Nat.lt_trans (hf 0) (hf 1)
+
+def sqr (n : Nat) : Nat := n * n
+
+/-- `h2 : 0 < n` follows from `h1 : 2 < n`. The proof uses `h2` by name, so the re-run
+proof fails without it; `apply implied_hyp` with `omega` for `0 < n` proves the mutant.
+Weakening `h2` to `0 ≤ n` is proved the same way. -/
+theorem implied_hyp (n : Nat) (h1 : 2 < n) (h2 : 0 < n) : 0 < sqr n ∧ 2 < n :=
+  ⟨Nat.mul_pos h2 h2, h1⟩
