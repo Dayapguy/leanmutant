@@ -40,6 +40,17 @@ are compiled once per toolchain and cached (`~/.cache/leanaudit`,
 `~/.cache/leanmutant`). The project is the nearest Lake project above the
 first file (`--project DIR`).
 
+Three more options:
+
+- `--statements`, for theorems with no proof (`sorry`): there is nothing to
+  mutate against, so only look for a counterexample to each statement itself.
+- `--audit`: also run leanaudit's statement checks, in the same Lean process,
+  and print both results under each theorem. leanaudit's kernel replay, source
+  scan and LLM reading are not part of this.
+- `--theorem-timeout S`: stop starting new work on a theorem after `S`
+  seconds; its remaining mutants are left undecided. Re-runs of the proof then
+  get at most 200000 thousand heartbeats.
+
 With no `--theorems` it tests every `theorem` and `lemma` in the files. It
 writes a Markdown report (`--out`, default `leanmutant-report.md`) and, with
 `--json`, every mutant's result. Exit code: 2 if some theorem is FLAG, 1 if
@@ -254,6 +265,70 @@ hypothesis), with the expected verdicts in their docstrings. It runs on a VM
 (`bench/mathlib-toy.sh`); all 18 come out as expected.
 
 ## Results
+
+### How often does it catch a statement that was later fixed? (2026-12-22)
+
+Both benchmarks have public fix commits. `bench/fixes.py` takes each
+statement before and after such a commit, compiles both on Mathlib v4.34, and
+runs leanmutant's counterexample search (`#leanmut_check`) and leanaudit's
+mechanical checks on each. These statements have no proofs, so nothing is
+mutated. Repositories:
+[trishullab/PutnamBench](https://github.com/trishullab/PutnamBench) and
+[yangky11/miniF2F-lean4](https://github.com/yangky11/miniF2F-lean4), cloned
+when the benchmark is built.
+
+A statement counts as flagged only on hard evidence: a counterexample, a proof
+of the negation, or a proof that the hypotheses contradict each other.
+
+| | PutnamBench | miniF2F |
+|---|---|---|
+| pairs from fix commits | 170 | 29 |
+| compared (both compile, statement differs) | 103 | 19 |
+| old version flagged, fixed one not: by leanmutant | 5 | 8 |
+| … by leanaudit | 3 | 6 |
+| … **by either** | **8** | **10** |
+| fixed version flagged, old one not | 3 | 1 |
+
+- **I checked every counterexample and contradiction behind this table by
+  hand; all are real.** The 4 "fixed version only" flags are bugs that the
+  "fix" introduced (an answer changed from 1 to 19, a default argument in place
+  of a hypothesis, a recurrence made contradictory).
+- One of the 8 PutnamBench catches is real but not the bug that commit fixed
+  (`putnam_1964_b6`: its `(D := …)` is a default argument, so `D` can be
+  anything).
+- The share of bugs caught is higher than 8 / 103 suggests, and I don't know
+  it exactly: not every commit whose message says "fix" repairs a logical
+  error. 32 of the 103 come from one commit that changed which distance
+  function is used.
+- PutnamBench is mostly reals, sets, functions and topology, where small
+  values rarely exist. miniF2F is mostly computation, and there about half of
+  the changed statements are caught.
+- leanmutant and leanaudit find different bugs: of the 18 catches, 10 are
+  leanmutant's alone and 5 leanaudit's alone.
+- Two weaker signals were useless here and are not counted: "no small value
+  satisfies the hypotheses" and "automation proves it" fire on hundreds of
+  correct miniF2F statements.
+
+**Statements still broken today.** The same checks on all 488 current
+statements of `yangky11/miniF2F-lean4` (commit `5746b7d`) refute 5:
+
+| statement | what is wrong |
+|---|---|
+| `mathd_algebra_208` | `1000000^(1/3)`: the exponent is natural-number division, so 0. False. |
+| `mathd_algebra_275` | `11^(1/4)`: the same, so the hypothesis never holds and the theorem says nothing. |
+| `aime_1988_p3` | `1 < x` is missing: false at `x = 1`, where both logarithms are 0. |
+| `imo_1967_p3` | missing parentheses: the product ends before `- c k`. False at `k = m = n = 2`. |
+| `mathd_algebra_433` | claims `f 8 = 19`; it is 1. |
+
+[google-deepmind/miniF2F](https://github.com/google-deepmind/miniF2F) has all
+five fixed, which confirms them independently.
+[miniF2F-v2](https://github.com/roozbeh-yz/miniF2F_v2) still has the
+`mathd_algebra_275` text (I proved its hypothesis impossible) and the
+`imo_1967_p3` text.
+
+One run also had a false alarm, `amc12a_2020_p4`, from a `∀ n` hypothesis
+checked only for small `n`. The report already labels such results "not a
+proof", and the benchmark does not count them.
 
 ### leanaudit's second red team (2026-12-14)
 
@@ -809,8 +884,6 @@ neither `decide` nor Plausible applies.
   are untested. What's left is mostly hard: Diophantine variants, geometric
   inequalities, convexity, values for structures with proof fields
   (`Line`). Further gains would come one theorem at a time.
-- Cap the time per theorem, and give failing re-runs less than the full
-  heartbeat budget.
 - More data: the 3 PutnamBench files that need Lean 4.27 (leanaudit does not compile there), and a larger set of AI-written proofs.
 
 ## Limits

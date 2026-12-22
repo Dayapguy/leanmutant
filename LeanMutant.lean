@@ -540,8 +540,15 @@ partial def smallValues (t : Expr) : MetaM (Option (Array Expr)) := do
     if t' != t then return ← smallValues t'
   return none
 
-/-- Has the `withBudget` around us run out? -/
+/-- Has the theorem's time cap (`#leanmut T within seconds`) run out? -/
+def pastDeadline : MetaM Bool := do
+  match (← getOptions).find? `leanmut.deadline with
+  | some (.ofNat t) => return (← IO.monoMsNow) ≥ t
+  | _ => return false
+
+/-- Has the `withBudget` around us, or the theorem's time cap, run out? -/
 def overBudget : MetaM Bool := do
+  if ← pastDeadline then return true
   match (← getOptions).find? `leanaudit.stopAt with
   | some (.ofNat n) => return (← IO.getNumHeartbeats) ≥ n
   | _ => return false
@@ -1407,10 +1414,14 @@ def judge (thm : Name) (replay? : Option Replay) (replayHb : Nat) (m : Mutant) :
   let base : MutResult := { id := m.id, op := c.op, site := c.site, direction := c.direction,
                             statement := truncate (← pp c.expr) 2000, result := "unknown" }
   let fin (r : MutResult) : TermElabM MutResult := do return { r with ms := (← IO.monoMsNow) - t0 }
+  -- each stage is bounded by heartbeats; the time cap is looked at between them
+  let capped := fin { base with method := "not finished: time cap" }
+  if ← pastDeadline then return ← capped
   if let some r := replay? then
     let tac ← replayTactic r c.dropIdx
     if ← closesBy c.expr tac replayHb then
       return ← fin { base with result := "proved-by-original-proof" }
+  if ← pastDeadline then return ← capped
   if c.site.startsWith "hyp" then
     if let some tac ← impliedTactic thm then
       if ← withBudget (closesBy c.expr tac (tacticHeartbeats / 2)) then
@@ -1418,12 +1429,14 @@ def judge (thm : Name) (replay? : Option Replay) (replayHb : Nat) (m : Mutant) :
         return ← fin { base with result := "proved-by-automation", method }
   if let some t ← withBudget (tryAutomationWith proveBattery c.expr) then
     return ← fin { base with result := "proved-by-automation", method := t }
+  if ← pastDeadline then return ← capped
   let (cex, stats) ← withBudget (smallCounterexample c.expr)
   if let some (at_, how) := cex then
     let result := if how.startsWith "decide, with" then "refuted-by-bounded-check"
       else if how.startsWith "numerical" then "refuted-numerically" else "refuted-by-decide"
     return ← fin { base with result, method := how, counterexample := some at_ }
   let base := { base with search := some stats }
+  if ← pastDeadline then return ← fin { base with method := "not finished: time cap" }
   let refuted ← withBudget do
     for (name, src) in refuteTactics do
       if let some tac ← parseTactic? s!"({src})" then
@@ -1439,19 +1452,49 @@ def judge (thm : Name) (replay? : Option Replay) (replayHb : Nat) (m : Mutant) :
                                  method := s!"from the original conclusion, by {t}" }
   fin base
 
-/-- `#leanmut T` or `#leanmut T heartbeats`: mutate `T` and print one
-`LEANMUT_JSON {…}` line. -/
-syntax (name := leanmutCmd) "#leanmut " ident (ppSpace num)? : command
+/-- The declaration in this file that `id` means here. A plain lookup can land on an imported
+theorem instead: in `namespace Nat`, after `protected theorem add_comm`, `add_comm` is the
+general one. -/
+def declaredHere (id : Syntax) : CommandElabM Name := do
+  let env ← getEnv
+  let here (n : Name) := env.contains n && (env.getModuleIdxFor? n).isNone
+  let full := (← getCurrNamespace) ++ id.getId
+  if here full then return full
+  let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
+  unless here n do throwError "{id.getId} means {n} here, which is not declared in this file"
+  return n
+
+/-- `#leanmut_audit T`: leanaudit's statement checks on the same `T` as `#leanmut T`. -/
+syntax (name := leanmutAuditCmd) "#leanmut_audit " ident : command
+
+@[command_elab leanmutAuditCmd] def elabLeanMutAudit : CommandElab := fun stx => do
+  let r ← LeanAudit.audit (← declaredHere stx[1])
+  IO.println s!"LEANAUDIT_JSON {(toJson r).compress}"
+
+/-- Heartbeats (thousands) for a re-run of the proof under a time cap: a proof that fails on a
+mutant often fails slowly. -/
+def cappedReplayHeartbeats : Nat := 200000
+
+/-- `#leanmut T`, `#leanmut T heartbeats`, `#leanmut T within seconds`: mutate `T` and print
+one `LEANMUT_JSON {…}` line. -/
+syntax (name := leanmutCmd) "#leanmut " ident (ppSpace num)? (&" within " num)? : command
 
 @[command_elab leanmutCmd] def elabLeanMut : CommandElab := fun stx => do
   let t0 ← IO.monoMsNow
-  let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo stx[1]
+  let n ← declaredHere stx[1]
   let some ci := (← getEnv).find? n | throwError "unknown {n}"
   let ty := ci.type
   let optHb := maxHeartbeats.get (← getOptions)
   let replayHb := match stx[2].getOptional? with
     | some h => h.isNatLit?.getD optHb
     | none => optHb
+  let cap := if stx[3].getNumArgs == 2 then stx[3][1].isNatLit? else none
+  let replayHb := match cap with
+    | some _ => if replayHb == 0 then cappedReplayHeartbeats else min replayHb cappedReplayHeartbeats
+    | none => replayHb
+  let withCap {α : Type} (x : TermElabM α) : TermElabM α := match cap with
+    | some secs => withOptions (·.insert `leanmut.deadline (.ofNat (t0 + secs * 1000))) x
+    | none => x
   let replayE ← replayOf n ty
   -- control: the replay must prove the unchanged statement, or it is not used
   let (replay?, control) ← match replayE with
@@ -1461,7 +1504,7 @@ syntax (name := leanmutCmd) "#leanmut " ident (ppSpace num)? : command
       if ← liftTermElabM (closesBy ty tac replayHb) then pure (some r, "ok")
       else pure (none, "failed: the re-run proof does not prove the unchanged statement")
   let (muts, illTyped, weaker, equivalent) ← liftTermElabM <| withBudget (factor := 40) (mutantsOf ty)
-  let results ← liftTermElabM <| parallelMap muts (judge n replay? replayHb)
+  let results ← liftTermElabM <| withCap <| parallelMap muts (judge n replay? replayHb)
     (fun m e => { id := m.id, op := m.cand.op, site := m.cand.site, direction := m.cand.direction,
                   statement := "", result := "error", method := truncate e 300 })
   let hyps ← liftTermElabM <| forallTelescope ty fun xs _ => do
@@ -1489,12 +1532,38 @@ where
   hypName (n : Name) : String :=
     if n.hasMacroScopes then toString n.eraseMacroScopes ++ "✝" else toString n
 
+/-- `#leanmut_check T`: is the statement of `T` itself false at small values? For statements
+with no proof yet (`sorry`), where there is nothing to mutate against. Prints one
+`LEANMUT_CHECK {…}` line. -/
+syntax (name := leanmutCheckCmd) "#leanmut_check " ident : command
+
+@[command_elab leanmutCheckCmd] def elabLeanMutCheck : CommandElab := fun stx => do
+  let t0 ← IO.monoMsNow
+  let n ← declaredHere stx[1]
+  let some ci := (← getEnv).find? n | throwError "unknown {n}"
+  let (cex, stats) ← liftTermElabM <| withBudget (factor := 20) (smallCounterexample ci.type)
+  -- a statement without variables has nothing to search: try to prove its negation
+  let refuted ← liftTermElabM <| withBudget do
+    if cex.isSome then return none
+    for (name, src) in refuteTactics do
+      if let some tac ← parseTactic? s!"({src})" then
+        if ← closesBy (mkNot ci.type) tac then return some name
+    return none
+  let cex := cex.orElse fun _ => refuted.map fun t => ("the negation is proved", t)
+  let j := Json.mkObj [
+    ("theorem", toJson n.toString),
+    ("counterexample", toJson (cex.map (·.1))),
+    ("method", toJson (cex.map (·.2))),
+    ("search", toJson stats),
+    ("ms", toJson ((← IO.monoMsNow) - t0))]
+  IO.println s!"LEANMUT_CHECK {j.compress}"
+
 /-- `#leanmut_declare T i j …`: add mutants `i j …` of `T` as `sorry` theorems
 `T._mut<i>`, for random testing (`#leanaudit_random`) in a separate process. -/
 syntax (name := leanmutDeclareCmd) "#leanmut_declare " ident (ppSpace num)* : command
 
 @[command_elab leanmutDeclareCmd] def elabLeanMutDeclare : CommandElab := fun stx => do
-  let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo stx[1]
+  let n ← declaredHere stx[1]
   let some ci := (← getEnv).find? n | throwError "unknown {n}"
   let ids := stx[2].getArgs.filterMap (·.isNatLit?)
   let (muts, _, _, _) ← liftTermElabM <| withBudget (factor := 40) (mutantsOf ci.type)

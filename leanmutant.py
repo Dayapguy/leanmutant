@@ -104,7 +104,7 @@ def theorems_in(text: str) -> list[tuple[str, int, int | None]]:
 # a line that starts a new command (PutnamBench puts `:`, `:=` and `by` in column 0, so
 # "the next unindented line" is not enough)
 COMMAND_START = re.compile(
-    r"^(?:/--|/-!|@\[|#|(?:theorem|lemma|def|example|end|namespace|section|open|noncomputable|"
+    r"^(?:/--|/-!|@\[|#|(?:alias|deprecated_alias|assert_not_exists|library_note|theorem|lemma|def|example|end|namespace|section|open|noncomputable|"
     r"private|protected|instance|abbrev|structure|class|inductive|set_option|variable|universe|"
     r"attribute|macro|macro_rules|syntax|notation|infix|infixl|infixr|prefix|postfix|local|"
     r"scoped|elab|mutual|opaque|axiom|deriving|initialize|irreducible_def|include|omit)\b)")
@@ -132,13 +132,25 @@ def with_commands(text: str, cmds: dict[int, str]) -> str:
     return "\n".join(out) + "\n"
 
 
+MODULE_LINE = re.compile(r"(\s*(?:/-.*?-/\s*|--[^\n]*\n\s*)*)(module\b[^\n]*\n)", re.S)
+
+
+def without_module_system(text: str) -> str:
+    """A `module` file may only import `module` files, which the cores are not: make the copy an
+    ordinary file. Visibility and `meta` markers don't change what a statement says."""
+    m = MODULE_LINE.match(text)
+    if not m:
+        return text
+    text = text[:m.start(2)] + "\n" + text[m.end():]
+    text = re.sub(r"^(?:public[ \t]+)?(?:meta[ \t]+)?import[ \t]+(?:all[ \t]+)?", "import ", text, flags=re.M)
+    text = re.sub(r"^(?:@\[expose\][ \t]+)?(?:public[ \t]+)?(?:meta[ \t]+)?section\b", "section", text, flags=re.M)
+    text = re.sub(r"^((?:@\[[^\]\n]*\][ \t]*)?)public[ \t]+", r"\1", text, flags=re.M)
+    return re.sub(r"@\[expose\][ \t]*", "", text)
+
+
 def with_header(text: str) -> str:
-    """Load the cores before the file's own imports (after a `module` line if there is one)."""
-    head = "import LeanAuditCore\nimport LeanMutantCore\n"
-    m = re.match(r"(\s*(?:/-.*?-/\s*|--[^\n]*\n\s*)*)(module\b[^\n]*\n)", text, re.S)
-    if m:
-        return text[:m.end()] + head + text[m.end():]
-    return head + text
+    """Load the cores before the file's own imports."""
+    return "import LeanAuditCore\nimport LeanMutantCore\n" + without_module_system(text)
 
 
 def lean_str(s: str) -> str:
@@ -146,18 +158,27 @@ def lean_str(s: str) -> str:
 
 
 def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, timeout: int,
-             random: bool, verbose: bool) -> dict:
+             random: bool, verbose: bool, cap: int | None = None,
+             check: set[str] | bool = False, audit: bool = False) -> dict:
+    """Mutate the file's theorems. The names in `check` (or all of them, with `check=True`) have
+    no proof to mutate against: their statements are only searched for counterexamples."""
     text = f.read_text(encoding="utf-8")
     thms = [t for t in theorems_in(text) if wanted is None or t[0] in wanted
             or any(t[0].endswith("." + w) or w.endswith("." + t[0]) for w in wanted)]
-    rec = {"file": str(f), "theorems": [], "errors": []}
+    rec = {"file": str(f), "theorems": [], "checks": [], "audits": [], "errors": []}
     if not thms:
         return rec
     work = project / ".leanmutant"
     work.mkdir(exist_ok=True)
     tag = re.sub(r"\W", "_", f.stem)
     copy = work / f"{tag}_mut.lean"
-    cmds = {i: f"#leanmut {n}" + (f" {hb}" if hb else "") for n, i, hb in thms}
+    within = f" within {cap}" if cap else ""
+    checked = lambda n: check is True or (bool(check) and any(
+        c == n or c.endswith("." + n) for c in check))
+    cmds = {i: f"#leanmut_check {n}" if checked(n) else f"#leanmut {n}" + (f" {hb}" if hb else "") + within
+            for n, i, hb in thms}
+    if audit:   # leanaudit's statement checks, in the same process (its core is already imported)
+        cmds = {i: cmds[i] + f"\n\n#leanmut_audit {n}" for n, i, _ in thms}
     copy.write_text(with_header(with_commands(text, cmds)), encoding="utf-8")
     t0 = time.monotonic()
     try:
@@ -167,7 +188,18 @@ def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, tim
         out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         rec["errors"].append(f"timed out after {timeout} s")
     for line in out.splitlines():
-        if line.startswith("LEANMUT_JSON "):
+        if line.startswith("LEANAUDIT_JSON "):
+            a = json.loads(line[len("LEANAUDIT_JSON "):])
+            a["theoremName"] = display_name(a["theoremName"])
+            # leanaudit's own reading of its result, without its kernel replay and source scan
+            v = la.judge(a, {}, [], None, bool(a.get("usesSorry")))
+            rec["audits"].append({"theorem": a["theoremName"], "level": v.level,
+                                  "reasons": v.reasons + v.review, "raw": a})
+        elif line.startswith("LEANMUT_CHECK "):
+            c = json.loads(line[len("LEANMUT_CHECK "):])
+            c["theorem"] = display_name(c["theorem"])
+            rec["checks"].append(c)
+        elif line.startswith("LEANMUT_JSON "):
             t = json.loads(line[len("LEANMUT_JSON "):])
             t["theorem"] = display_name(t["theorem"])
             # Lean reports lines of the copy; give the original file's line
@@ -245,6 +277,8 @@ def undecided_note(m: dict) -> str:
         return f"held at {s['held']} of {s['assignments']} tested points"
     if k == "never met":
         return f"no tested point satisfies the hypotheses ({s['assignments']} tried)"
+    if s.get("stopped") == "budget":
+        return "not testable: out of time or budget"
     return f"not testable: {s['stopped']}" if s.get("stopped") else ""
 
 
@@ -331,6 +365,25 @@ MEANING = {
 }
 
 
+def check_line(c: dict) -> str:
+    """What `#leanmut_check` found about a statement that has no proof."""
+    if c.get("counterexample"):
+        return f"**the statement is false** ({c['method']}): {c['counterexample']}"
+    k = undecided_kind(c)
+    note = undecided_note(c)
+    return "no counterexample" + (f" ({note})" if note else " (not testable)" if k == "untested" else "")
+
+
+def audit_lines(r: dict, theorem: str) -> list[str]:
+    a = next((a for a in r.get("audits", []) if a["theorem"] == theorem), None)
+    if a is None:
+        return []
+    out = [f"leanaudit's statement checks: **{a['level']}**"
+           + ("" if a["reasons"] else " (no red flags)") + "\n"]
+    out += [f"- {x}" for x in a["reasons"]]
+    return out + [""] if a["reasons"] else out
+
+
 def tight_evidence(t: dict, limit: int = 6) -> list[str]:
     """Refuted mutants that strengthen the statement: where the
     statement is tight. Each is a fact to hold against the English claim: if the claim says
@@ -381,6 +434,11 @@ def render(recs: list[dict]) -> str:
     allc = [(r, t, classify(t)) for r in recs for t in r["theorems"]]
     counts = {v: sum(c["verdict"] == v for _, _, c in allc) for v in ICON}
     out.append(f"{len(allc)} theorems: " + ", ".join(f"{ICON[v]} {v} {n}" for v, n in counts.items()))
+    audits = [a for r in recs for a in r.get("audits", [])]
+    if audits:
+        out.append("\nleanaudit's statement checks: " + ", ".join(
+            f"{k} {sum(a['level'] == k for a in audits)}" for k in ("FAIL", "MISLEADING", "REVIEW", "PASS"))
+            + ". Its kernel replay and source scan are not run here: use leanaudit on the project for those.")
     tot = {k: sum(c[k] for _, _, c in allc)
            for k in ("judged", "proved", "refuted", "unknown", "held", "never met", "untested")}
     out.append(f"\n{tot['judged']} mutants judged: {tot['proved']} proved, {tot['refuted']} refuted, "
@@ -401,6 +459,9 @@ def render(recs: list[dict]) -> str:
             out.append(f"> {e}")
         if r["errors"]:
             out.append("")
+        for c in r.get("checks", []):
+            out.append(f"### `{c['theorem']}`: {check_line(c)}\n")
+            out += audit_lines(r, c["theorem"])
         for t in r["theorems"]:
             c = classify(t)
             out.append(f"### {ICON[c['verdict']]} `{t['theorem']}` (line {t['line']}): {c['verdict']}\n")
@@ -415,6 +476,7 @@ def render(recs: list[dict]) -> str:
                 out.append(f"No small values satisfy the hypotheses ({nm['assignments']} tried), and nothing "
                            "proves them contradictory. If they can't hold together, the theorem says "
                            "nothing; either way, changes to the conclusion can't be refuted by testing.\n")
+            out += audit_lines(r, t["theorem"])
             for _, text in c["findings"]:
                 out.append(f"- {text}")
             if c["findings"]:
@@ -438,7 +500,7 @@ def render(recs: list[dict]) -> str:
                 how = m.get("method", "")
                 if m.get("counterexample"):
                     how += f" ({short(m['counterexample'], 100)})"
-                if m["result"] == "unknown":
+                if m["result"] == "unknown" and not how.startswith("not finished"):
                     how = (how + "; " if how else "") + undecided_note(m)
                 out.append(f"| {m['id']} | {m['op']} | {m['site']} | {m['direction']} | {m['result']} | "
                            f"{how.replace('|', '/')} |")
@@ -458,6 +520,12 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=1, help="files run at once (each Lean process also "
                     "judges a theorem's mutants in parallel)")
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per file")
+    ap.add_argument("--audit", action="store_true",
+                    help="also run leanaudit's statement checks and report both together")
+    ap.add_argument("--statements", action="store_true",
+                    help="for theorems with no proof (`sorry`): only look for counterexamples to the statements")
+    ap.add_argument("--theorem-timeout", type=int, metavar="S",
+                    help="seconds per theorem: mutants not judged by then are left undecided")
     ap.add_argument("--max-mutants", type=int, default=14,
                     help="mutants per theorem besides dropped hypotheses and conclusion→False")
     ap.add_argument("--tactic-heartbeats", type=int, help="heartbeats (thousands) per automation attempt")
@@ -482,10 +550,16 @@ def main() -> None:
     random = not a.no_random and has_plausible(project)
     wanted = set(a.theorems) if a.theorems else None
     with ThreadPoolExecutor(max(1, a.jobs)) as ex:
-        recs = list(ex.map(lambda f: run_file(la, project, f, wanted, env, a.timeout, random, a.verbose), files))
+        recs = list(ex.map(lambda f: run_file(la, project, f, wanted, env, a.timeout, random, a.verbose,
+                                              a.theorem_timeout, a.statements, a.audit), files))
     a.out.write_text(render(recs), encoding="utf-8")
     if a.json:
         a.json.write_text(json.dumps(recs, ensure_ascii=False, indent=1), encoding="utf-8")
+    if a.statements:
+        checks = [c for r in recs for c in r["checks"]]
+        false = sum(bool(c.get("counterexample")) for c in checks)
+        print(f"{len(checks)} statements: {false} false; report: {a.out}")
+        sys.exit(2 if false else 0)
     verdicts = [classify(t)["verdict"] for r in recs for t in r["theorems"]]
     print(f"{len(verdicts)} theorems: " + ", ".join(f"{v} {verdicts.count(v)}" for v in ICON) + f"; report: {a.out}")
     sys.exit(2 if "FLAG" in verdicts else 1 if "REVIEW" in verdicts else 0)
