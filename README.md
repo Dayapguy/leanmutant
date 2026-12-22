@@ -65,6 +65,11 @@ some is REVIEW, else 0.
 | ➖ SLACK | A stronger statement is proved: a hypothesis can be dropped or weakened, or the conclusion strengthened. Often harmless for a proved lemma; for a benchmark statement, compare with the English. |
 | ✅ OK | Every mutant was refuted or left undecided. |
 
+A different conclusion that is only proved *with the theorem itself as a lemma*
+(`∑ k ∈ range (n + 2), n.choose k = 2 ^ n`: the added term is 0) says nothing
+the theorem doesn't, so it is listed in the mutant table and doesn't make the
+theorem REVIEW.
+
 Each theorem also gets a list of **stronger statements nearby that are false**:
 mutants that strengthen the statement and that Lean refuted, with the
 counterexample. They show where the statement is tight. Read them against
@@ -330,6 +335,38 @@ One run also had a false alarm, `amc12a_2020_p4`, from a `∀ n` hypothesis
 checked only for small `n`. The report already labels such results "not a
 proof", and the benchmark does not count them.
 
+### A real library: ℕ lemmas in Mathlib (2026-12-22)
+
+`bench/mathlib.sh` runs leanmutant on 892 theorems of Mathlib v4.34: binomials,
+factorials, enumerative combinatorics, logarithms, square roots, gcd and
+intervals. With `--theorem-timeout 60` and two jobs on a 4-core VM it takes 47
+minutes.
+
+- **4390 mutants judged:** 57 proved, 2757 refuted, 1576 undecided. 1332 of
+  those could not be tested, mostly because there are no small values to try
+  for types like `Composition` or `DyckWord`; 70 were cut off by the time cap.
+- **Verdicts:** 0 FLAG, 11 REVIEW, 1 SLACK, 880 OK. No bugs, as expected of
+  Mathlib.
+- **The 12 findings, each checked by hand:**
+  - 2 are real slack, both harmless: the hypothesis `1 < b` of `Nat.log.go_aux`
+    follows from the other two, and
+    `Nat.add_factorial_succ_lt_factorial_add_succ` still holds with `(n + 2)!`
+    in place of `(n + 1)!`.
+  - 5 are weaker statements that the direction check didn't recognise as weaker
+    (monotonicity on a smaller set, a gcd over fewer terms, a shifted product).
+  - 5 are other true facts next to the stated one (`uniformBell 1 n = 1` beside
+    `uniformBell 0 n = 1`, `sqrt 2 = 1` beside `sqrt 1 = 1`).
+- **The first run gave 28 findings.** 16 were only consequences of the theorem
+  itself, mostly sums that gain a zero term, and no longer count (see
+  Verdicts). The rule also hides something a reader might want:
+  `Nat.log_eq_one_iff` says `1 < b` where `0 < b` would do, and that is now
+  only in its mutant table. The other change: `sqrt 1 = 1` → `sqrt 2 = 1`
+  was called stronger, and is now incomparable, as for any change to a
+  statement without variables.
+- The original proof could be re-run for 689 theorems; for the rest only
+  automation was used. One file (`InclusionExclusion`) didn't compile as a
+  copy and was not tested.
+
 ### leanaudit's second red team (2026-12-14)
 
 `leanaudit/redteam2`: 23 theorems that hide a mismatch between the statement
@@ -450,7 +487,8 @@ changed conclusion.
   **REVIEW**. `∑ k ∈ range (n + 1), n.choose k * k = n * 2 ^ (n - 1)` still
   holds over `range (n + 2)`, because the added term has `n.choose (n + 1) =
   0`. That's harmless, and the report says what it is: the conclusion still
-  holds after the change.
+  holds after the change. (Since 2026-12-22 a consequence like this no longer
+  makes a theorem REVIEW.)
 - The held mutants left are mostly true but hard (`problem_414270`'s
   variants are Diophantine equations, `problem_548489`'s `^ 4` needs
   Euler's inequality `R ≥ 2r`), or false only at values the search lacks

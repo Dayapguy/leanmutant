@@ -154,7 +154,12 @@ def resolve (c : Cand) : MetaM (Option Cand) := do
   let s ← provesCheaply g1
   let w ← provesCheaply g2
   if s && w then return none
-  return some { c with goals? := none, atomDir := if s then 1 else if w then -1 else 0 }
+  -- without variables, `new → old` holds whenever `old` is true: that is no direction
+  -- (`sqrt 2 = 1` is not stronger than `sqrt 1 = 1`)
+  let closed ← forallTelescope g1 fun xs _ => do
+    let some new := xs.back? | return false
+    return !(← inferType new).hasFVar
+  return some { c with goals? := none, atomDir := if closed then 0 else if s then 1 else if w then -1 else 0 }
 
 /-- Polarity of the explicit arguments under head constant `c`, at polarity `pol`. -/
 def argPolarity (c : Name) (pol : Int) : Int :=

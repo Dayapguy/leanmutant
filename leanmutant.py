@@ -312,6 +312,10 @@ def classify(t: dict) -> dict:
             raise_to("FLAG")
             findings.append(("FLAG", f"the hypotheses are contradictory: {how} also proves `False`"))
         elif m["site"] == "conclusion" and m["direction"] == "incomparable":
+            # proved with the theorem itself as a lemma: it says nothing the theorem doesn't
+            # (a sum that gains a zero term), so it is listed in the table only
+            if m.get("method", "").startswith("from the original"):
+                continue
             raise_to("REVIEW")
             findings.append(("REVIEW", f"the conclusion still holds after `{m['op']}` (proved by {how}): "
                                        f"`{short(m['statement'])}`"))
