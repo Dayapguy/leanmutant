@@ -46,7 +46,8 @@ Three more options:
   mutate against, so only look for a counterexample to each statement itself.
 - `--audit`: one report from both tools. It runs leanaudit on the same theorems
   (kernel replay, source scan, statement checks) and shows both verdicts in one
-  table, worst first, then under each theorem. leanaudit's full report is
+  table, worst first, with leanaudit's two answers ("proof real?", "says what's
+  claimed?"), then repeats them under each theorem. leanaudit's full report is
   written next to it (`*.leanaudit.md`), and the run costs what a leanaudit run
   costs on top of the mutation testing. Add `--llm-cmd "claude -p"` for
   leanaudit's model reading (this makes model calls). A file that is not part

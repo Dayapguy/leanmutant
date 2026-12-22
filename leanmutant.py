@@ -194,9 +194,11 @@ def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, tim
             a = json.loads(line[len("LEANAUDIT_JSON "):])
             a["theoremName"] = display_name(a["theoremName"])
             # leanaudit's own reading of its result, without its kernel replay and source scan
-            v = la.judge(a, {}, [], None, bool(a.get("usesSorry")))
+            # (a `sorry` is only expected, and overlooked, with `--statements`)
+            v = la.judge(a, {}, [], None, checked(a["theoremName"]))
             rec["audits"].append({"theorem": a["theoremName"], "level": v.level,
-                                  "reasons": v.reasons + v.review, "raw": a})
+                                  "reasons": v.reasons + v.review, "proof": v.proof,
+                                  "claim": la.claim_answer(v, None), "raw": a})
         elif line.startswith("LEANMUT_CHECK "):
             c = json.loads(line[len("LEANMUT_CHECK "):])
             c["theorem"] = display_name(c["theorem"])
@@ -266,6 +268,7 @@ def full_audit(la, project: Path, recs: list[dict], mods: dict[str, str], a: arg
         if name in owner:
             owner[name]["audits"].append({"theorem": name, "level": v.get("level", "?"),
                                           "reasons": v.get("reasons", []) + v.get("review", []),
+                                          "proof": v.get("proof", "—"), "claim": v.get("claim", "—"),
                                           "full": True, "details": md.name})
     mine[0]["projectWide"] = data.get("projectWide", [])
 
@@ -440,7 +443,8 @@ def audit_lines(r: dict, theorem: str) -> list[str]:
     if a is None:
         return []
     out = [("leanaudit" if a.get("full") else "leanaudit's statement checks") + f": **{a['level']}**"
-           + ("" if a["reasons"] else " (no red flags)") + "\n"]
+           + ("" if a["reasons"] else " (no red flags)")
+           + (f". Proof real? {a['proof']}. Says what's claimed? {a['claim']}." if "proof" in a else "") + "\n"]
     out += [f"- {x}" for x in a["reasons"]]
     return out + [""] if a["reasons"] else out
 
@@ -503,8 +507,10 @@ def summary(recs: list[dict]) -> list[str]:
             a = level.get(name, {})
             rank = min(RANK.get(a.get("level"), 3), RANK.get(mine, 3))
             why = (a.get("reasons") or findings or [""])[0]
-            rows.append((rank, f"| `{name}` | {a.get('level', '—')} | {mine} | {short(why, 160).replace('|', '¦')} |"))
-    return (["| theorem | leanaudit | leanmutant | main reason |", "|---|---|---|---|"]
+            rows.append((rank, f"| `{name}` | {a.get('level', '—')} | {a.get('proof', '—')} | {a.get('claim', '—')} "
+                               f"| {mine} | {short(why, 160).replace('|', '¦')} |"))
+    return (["| theorem | leanaudit | proof real? | says what's claimed? | leanmutant | main reason |",
+             "|---|---|---|---|---|---|"]
             + [row for _, row in sorted(rows, key=lambda x: x[0])] + [""])
 
 
