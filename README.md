@@ -296,27 +296,28 @@ of the negation, or a proof that the hypotheses contradict each other.
 | | PutnamBench | miniF2F |
 |---|---|---|
 | pairs from fix commits | 170 | 29 |
-| compared (both compile, statement differs) | 103 | 19 |
-| old version flagged, fixed one not: by leanmutant | 5 | 8 |
+| compared (Lean accepts both statements, and they differ) | 87 | 19 |
+| old version flagged, fixed one not: by leanmutant | 4 | 8 |
 | … by leanaudit | 3 | 6 |
-| … **by either** | **8** | **10** |
-| fixed version flagged, old one not | 3 | 1 |
+| … **by either** | **7** | **10** |
+| fixed version flagged, old one not | 2 | 1 |
 
 - **I checked every counterexample and contradiction behind this table by
-  hand; all are real.** The 4 "fixed version only" flags are bugs that the
-  "fix" introduced (an answer changed from 1 to 19, a default argument in place
-  of a hypothesis, a recurrence made contradictory).
-- One of the 8 PutnamBench catches is real but not the bug that commit fixed
-  (`putnam_1964_b6`: its `(D := …)` is a default argument, so `D` can be
-  anything).
-- The share of bugs caught is higher than 8 / 103 suggests, and I don't know
-  it exactly: not every commit whose message says "fix" repairs a logical
-  error. 32 of the 103 come from one commit that changed which distance
-  function is used.
+  hand; all are real.** Of the 3 "fixed version only" flags, two are bugs that
+  the "fix" introduced (an answer changed from 1 to 19, a recurrence made
+  contradictory). In `putnam_1971_a3` both versions take a default argument
+  where a hypothesis was meant, and only the new one could be tested.
+- The share of bugs caught is higher than 7 / 87 suggests, and I don't know it
+  exactly: not every commit whose message says "fix" repairs a logical error.
+  26 of the 87 come from one commit that changed which distance function is
+  used.
+- A first version of this table (PutnamBench: 8 of 103) counted 16 pairs with a
+  statement that Lean partly rejects (`Complex.abs` and the like, replaced by a
+  placeholder). The experiment below turned that up.
 - PutnamBench is mostly reals, sets, functions and topology, where small
   values rarely exist. miniF2F is mostly computation, and there about half of
   the changed statements are caught.
-- leanmutant and leanaudit find different bugs: of the 18 catches, 10 are
+- leanmutant and leanaudit find different bugs: of the 17 catches, 9 are
   leanmutant's alone and 5 leanaudit's alone.
 - Two weaker signals were useless here and are not counted: "no small value
   satisfies the hypotheses" and "automation proves it" fire on hundreds of
@@ -342,6 +343,50 @@ five fixed, which confirms them independently.
 One run also had a false alarm, `amc12a_2020_p4`, from a `∀ n` hypothesis
 checked only for small `n`. The report already labels such results "not a
 proof", and the benchmark does not count them.
+
+### Can a model catch what the checks miss? (2026-12-22)
+
+An experiment, not part of the tool (`bench/disprove.py`). I drew 20
+PutnamBench pairs at random from those neither tool caught (leaving out the
+distance-function commit). A model (Claude Sonnet 5.6, no tools) sees only the
+old statement and may write a Lean proof that it is false, or that its
+hypotheses contradict each other, with up to 4 tries, each after Lean's errors.
+A proof counts only if Lean accepts it against a target built from the theorem
+itself, with no `sorry` or extra axioms, so a wrong suspicion costs a call and
+raises no alarm.
+
+- 2 of the 20 turned out not to compile, leaving 18.
+- **11 of the 18 old statements were disproved**, 10 of them on the first try.
+  All 11 proofs exploit the defect that the official fix repairs (checked by
+  hand).
+
+| statement | defect |
+|---|---|
+| `putnam_1968_b4` | an integral across a singularity is 0 in Lean |
+| `putnam_1976_b3` | pairwise independence where mutual was meant |
+| `putnam_1977_b6` | `H` may be infinite, and `Nat.card H` is then 0 |
+| `putnam_1984_a6` (first version) | `n` where `n!` was meant |
+| `putnam_1984_a6` (second version) | periodicity demanded from 0 |
+| `putnam_1989_a1` | `=` binds tighter than `∧` |
+| `putnam_1995_b4` | the quadratic's small root satisfies the hypothesis too |
+| `putnam_2003_b2` | `seq (n - 1) 0` where index 1 was meant |
+| `putnam_2005_b3` | `f` is not required to be positive |
+| `putnam_2011_a1` | `l > 0` on a function doesn't make every value positive |
+| `putnam_2017_a2` | `x / 0 = 0` breaks the recurrence |
+
+- 10 of the 11 fixed versions were not disproved. The other one,
+  `putnam_1984_a6` after its first fix, is false as well; a later commit
+  repaired it (the second row of that theorem above).
+- Of the 7 not disproved: in 2 the model named a defect but could not prove the
+  statement false (`putnam_1967_b6`, `putnam_1997_a5`); at least 2 commits
+  repair nothing (`putnam_2022_b1`, `putnam_2016_b5`); for the other 3 it
+  answered that there is no bug, and I haven't checked whether it was right.
+- 39 model calls, 84k tokens in and 110k out ($1.45 at list price).
+
+**Read it with care.** PutnamBench and its fixes are public, so the model may
+have seen them in training, and this probably overstates what it would do on
+statements nobody has fixed. It is one run of one model on 18 statements. A
+statement that is true but says less than the English can't be caught this way.
 
 ### A real library: ℕ lemmas in Mathlib (2026-12-22)
 

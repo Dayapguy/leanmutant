@@ -139,6 +139,25 @@ def scan(repo: str, out: Path) -> None:
     print(f"{len(found)} statements: {out}")
 
 
+def compiled_text(header: str, decl: str) -> str:
+    """The file both checks are run on."""
+    name = DECL_START.search(decl).group(1)
+    # an old version may import a module path that no longer exists: all of Mathlib covers it
+    header = re.sub(r"^import\s+\S+[ \t]*$\n?", "", header, flags=re.M)
+    return lm.with_header(f"import Mathlib\nimport Aesop\n{header}\n\n{decl}\n\n"
+                          f"#leanmut_check {name}\n\n#leanaudit {name}\n")
+
+
+def statement_broken(header: str, decl: str, errors: list[str]) -> bool:
+    """Did Lean reject part of the statement? It is still added, with placeholders, so it can be
+    checked, but what gets checked is not what was written. Errors above the theorem are header
+    noise (an old `open`, a removed option) unless they leave a placeholder behind."""
+    text = compiled_text(header, decl)
+    start = text[:text.index(decl)].count("\n") + 1
+    at = (re.match(r"(\d+):\d+: error", e) for e in errors)
+    return any(m and int(m.group(1)) >= start for m in at)
+
+
 def compile_one(la, project: Path, env: dict, key: str, header: str, decl: str, timeout: int) -> dict:
     """Both checks on one version of one statement."""
     name = DECL_START.search(decl).group(1)
@@ -146,10 +165,7 @@ def compile_one(la, project: Path, env: dict, key: str, header: str, decl: str, 
     work = project / ".leanmutant"
     work.mkdir(exist_ok=True)
     f = work / f"{tag}.lean"
-    # an old version may import a module path that no longer exists: all of Mathlib covers it
-    header = re.sub(r"^import\s+\S+[ \t]*$\n?", "", header, flags=re.M)
-    text = f"import Mathlib\nimport Aesop\n{header}\n\n{decl}\n\n#leanmut_check {name}\n\n#leanaudit {name}\n"
-    f.write_text(lm.with_header(text), encoding="utf-8")
+    f.write_text(compiled_text(header, decl), encoding="utf-8")
     t0 = time.monotonic()
     rec: dict = {"errors": []}
     try:
@@ -166,6 +182,7 @@ def compile_one(la, project: Path, env: dict, key: str, header: str, decl: str, 
         elif ": error" in line and len(rec["errors"]) < 5:
             rec["errors"].append(line.split(".lean:", 1)[-1][:300])
     rec["seconds"] = round(time.monotonic() - t0)
+    rec["broken"] = statement_broken(header, decl, rec["errors"])
     f.unlink()
     return rec
 
@@ -216,8 +233,9 @@ def flags(r: dict) -> list[str] | None:
     """What the checks say against a statement; None if it did not compile. Hazards (truncating
     subtraction, junk values) are listed apart: they are advice, not a claim that it is wrong."""
     c, a = r.get("check"), r.get("audit")
-    broken = any("error" in e for e in r.get("errors", []))
-    if c is None or a is None or not a.get("found", True) or (broken and not a.get("statement")):
+    if c is None or a is None or not a.get("found", True) or r.get("broken"):
+        return None
+    if "sorry" in (a.get("statementExplicit") or ""):    # a placeholder from a definition above
         return None
     out = []
     # a counterexample that rests on a `∀ n` checked only for small n is not a claim
