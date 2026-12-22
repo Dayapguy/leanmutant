@@ -44,9 +44,14 @@ Three more options:
 
 - `--statements`, for theorems with no proof (`sorry`): there is nothing to
   mutate against, so only look for a counterexample to each statement itself.
-- `--audit`: also run leanaudit's statement checks, in the same Lean process,
-  and print both results under each theorem. leanaudit's kernel replay, source
-  scan and LLM reading are not part of this.
+- `--audit`: one report from both tools. It runs leanaudit on the same theorems
+  (kernel replay, source scan, statement checks) and shows both verdicts in one
+  table, worst first, then under each theorem. leanaudit's full report is
+  written next to it (`*.leanaudit.md`), and the run costs what a leanaudit run
+  costs on top of the mutation testing. Add `--llm-cmd "claude -p"` for
+  leanaudit's model reading (this makes model calls). A file that is not part
+  of one of the project's libraries can't be replayed or scanned: it gets the
+  statement checks only, and the report says so.
 - `--theorem-timeout S`: stop starting new work on a theorem after `S`
   seconds; its remaining mutants are left undecided. Re-runs of the proof then
   get at most 200000 thousand heartbeats.
@@ -54,7 +59,8 @@ Three more options:
 With no `--theorems` it tests every `theorem` and `lemma` in the files. It
 writes a Markdown report (`--out`, default `leanmutant-report.md`) and, with
 `--json`, every mutant's result. Exit code: 2 if some theorem is FLAG, 1 if
-some is REVIEW, else 0.
+some is REVIEW, else 0. With `--audit`, leanaudit's FAIL or MISLEADING also
+gives 2, and its REVIEW 1.
 
 ## Verdicts
 
@@ -87,7 +93,8 @@ be dropped on its own).
 ## How it works
 
 `leanmutant.py` copies each file into `.leanmutant/` with `#leanmut T` right
-after every theorem `T`, and compiles the copy with `lake env lean`. The
+after every theorem `T`, and compiles the copy with `lake env lean` (the copy is
+deleted afterwards unless Lean reported an error in it). The
 command therefore runs in the same scope as the theorem (`open`s, namespace,
 `variable`s, options).
 

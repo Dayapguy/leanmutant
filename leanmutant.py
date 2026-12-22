@@ -19,8 +19,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -210,11 +212,62 @@ def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, tim
         elif ": error" in line and len(rec["errors"]) < 20:
             rec["errors"].append(line[:400])
     rec["seconds"] = round(time.monotonic() - t0)
+    if not rec["errors"]:   # kept only to debug an error: leanaudit's source scan would read it
+        copy.unlink(missing_ok=True)
     if verbose:
         print(f"{f.name}: {len(rec['theorems'])} theorems in {rec['seconds']} s", file=sys.stderr)
     if random:
         random_pass(la, project, f, text, thms, rec, env, timeout)
     return rec
+
+
+def module_of(la, project: Path, f: Path) -> str | None:
+    """The file's module name, if it belongs to one of the project's libraries: only then can
+    leanaudit import it, replay it through the kernel and scan it."""
+    try:
+        mod = ".".join(f.relative_to(project).with_suffix("").parts)
+    except ValueError:
+        return None
+    return mod if any(mod == r or mod.startswith(r + ".") for r in la.lib_roots(project)) else None
+
+
+def full_audit(la, project: Path, recs: list[dict], mods: dict[str, str], a: argparse.Namespace) -> None:
+    """Run leanaudit on the theorems just tested (kernel replay, source scan, statement checks
+    and, with `--llm-cmd`, a model's reading) and attach its verdicts to the files' records. It
+    runs as a separate command, so only its JSON output is relied on."""
+    mine = [r for r in recs if r["file"] in mods]
+    owner = {t["theorem"]: r for r in mine for t in r["theorems"] + r["checks"]}
+    if not owner:
+        return
+    md = a.out.resolve().with_suffix(".leanaudit.md")
+    # what the libraries' root files import, plus the files under test
+    imports = [x for x in la.lib_roots(project) if (project / f"{x}.lean").exists()]
+    imports += [mods[r["file"]] for r in mine]
+    shutil.rmtree(project / ".leanmutant", ignore_errors=True)   # its copies are not project sources
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "audit.json"
+        cmd = [sys.executable, str(a.leanaudit.resolve() / "leanaudit.py"), str(project), *owner]
+        for m in dict.fromkeys(imports):
+            cmd += ["--import", m]
+        cmd += ["--json", str(out), "--out", str(md), "--timeout", str(a.timeout)]
+        cmd += ["--statements-only"] if a.statements else []
+        cmd += ["--llm-cmd", a.llm_cmd] if a.llm_cmd else []
+        if a.verbose:
+            print(f"leanaudit: {len(owner)} theorem(s) ...", file=sys.stderr)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if not out.exists():
+            why = " ".join((p.stdout + p.stderr).strip().splitlines()[-4:])
+            for r in mine:
+                r["errors"].append(f"leanaudit did not finish: {why[-600:]}")
+            return
+        data = json.loads(out.read_text(encoding="utf-8"))
+    for rep, v in zip(data["reports"], data["verdicts"]):
+        name = display_name(rep["theoremName"])
+        if name in owner:
+            owner[name]["audits"].append({"theorem": name, "level": v.get("level", "?"),
+                                          "reasons": v.get("reasons", []) + v.get("review", []),
+                                          "full": True, "details": md.name})
+    mine[0]["projectWide"] = data.get("projectWide", [])
 
 
 def has_plausible(project: Path) -> bool:
@@ -369,6 +422,10 @@ MEANING = {
 }
 
 
+# how bad a verdict of either tool is (0: worst)
+RANK = {"FAIL": 0, "MISLEADING": 0, "FLAG": 0, "false": 0, "REVIEW": 1, "SLACK": 2}
+
+
 def check_line(c: dict) -> str:
     """What `#leanmut_check` found about a statement that has no proof."""
     if c.get("counterexample"):
@@ -382,7 +439,7 @@ def audit_lines(r: dict, theorem: str) -> list[str]:
     a = next((a for a in r.get("audits", []) if a["theorem"] == theorem), None)
     if a is None:
         return []
-    out = [f"leanaudit's statement checks: **{a['level']}**"
+    out = [("leanaudit" if a.get("full") else "leanaudit's statement checks") + f": **{a['level']}**"
            + ("" if a["reasons"] else " (no red flags)") + "\n"]
     out += [f"- {x}" for x in a["reasons"]]
     return out + [""] if a["reasons"] else out
@@ -433,30 +490,57 @@ def hyp_line(h: dict, drop: dict | None) -> str:
     return f"| {name} | unknown | neither proved nor refuted without it |"
 
 
+def summary(recs: list[dict]) -> list[str]:
+    """One line per theorem with both tools' verdicts, the worst first."""
+    rows = []
+    for r in recs:
+        level = {a["theorem"]: a for a in r.get("audits", [])}
+        both = [(t["theorem"], classify(t)) for t in r["theorems"]]
+        items = [(n, c["verdict"], [x for _, x in c["findings"]]) for n, c in both]
+        items += [(c["theorem"], "false" if c.get("counterexample") else "none found",
+                   [check_line(c)] if c.get("counterexample") else []) for c in r.get("checks", [])]
+        for name, mine, findings in items:
+            a = level.get(name, {})
+            rank = min(RANK.get(a.get("level"), 3), RANK.get(mine, 3))
+            why = (a.get("reasons") or findings or [""])[0]
+            rows.append((rank, f"| `{name}` | {a.get('level', '—')} | {mine} | {short(why, 160).replace('|', '¦')} |"))
+    return (["| theorem | leanaudit | leanmutant | main reason |", "|---|---|---|---|"]
+            + [row for _, row in sorted(rows, key=lambda x: x[0])] + [""])
+
+
 def render(recs: list[dict]) -> str:
     out = ["# leanmutant report", ""]
     allc = [(r, t, classify(t)) for r in recs for t in r["theorems"]]
     counts = {v: sum(c["verdict"] == v for _, _, c in allc) for v in ICON}
-    out.append(f"{len(allc)} theorems: " + ", ".join(f"{ICON[v]} {v} {n}" for v, n in counts.items()))
+    if allc:    # nothing is mutated with `--statements`
+        out.append(f"{len(allc)} theorems: " + ", ".join(f"{ICON[v]} {v} {n}" for v, n in counts.items()))
     audits = [a for r in recs for a in r.get("audits", [])]
     if audits:
-        out.append("\nleanaudit's statement checks: " + ", ".join(
+        full = [a for a in audits if a.get("full")]
+        out.append("\nleanaudit: " + ", ".join(
             f"{k} {sum(a['level'] == k for a in audits)}" for k in ("FAIL", "MISLEADING", "REVIEW", "PASS"))
-            + ". Its kernel replay and source scan are not run here: use leanaudit on the project for those.")
-    tot = {k: sum(c[k] for _, _, c in allc)
-           for k in ("judged", "proved", "refuted", "unknown", "held", "never met", "untested")}
-    out.append(f"\n{tot['judged']} mutants judged: {tot['proved']} proved, {tot['refuted']} refuted, "
-               f"{tot['unknown']} undecided. Of these, {tot['held']} held at every tested point, "
-               f"{tot['never met']} have hypotheses no tested point satisfies, and {tot['untested']} "
-               f"could not be tested.\n")
+            + (f". Details, with the kernel replay and source scan: `{full[0]['details']}`." if full else "."))
+        if len(full) < len(audits):
+            out.append(f"\n{len(audits) - len(full)} of these got the statement checks only (no kernel replay "
+                       "or source scan): their files are not part of the project's libraries.")
+        for w in (w for r in recs for w in r.get("projectWide", [])):
+            out.append(f"\nleanaudit, about the whole project ({w['theorems']} theorems): {w['item']}")
+    if allc:
+        tot = {k: sum(c[k] for _, _, c in allc)
+               for k in ("judged", "proved", "refuted", "unknown", "held", "never met", "untested")}
+        out.append(f"\n{tot['judged']} mutants judged: {tot['proved']} proved, {tot['refuted']} refuted, "
+                   f"{tot['unknown']} undecided. Of these, {tot['held']} held at every tested point, "
+                   f"{tot['never met']} have hypotheses no tested point satisfies, and {tot['untested']} "
+                   f"could not be tested.\n")
     vac = [t["theorem"] for _, t, _ in allc if hyps_never_met(t)]
     if vac:
         out.append(f"No small values satisfy the hypotheses of {len(vac)} theorem(s): "
                    + ", ".join(f"`{n}`" for n in vac) + ". Changes to their conclusions can't be "
                    "refuted by testing.\n")
-    for v in ICON:
-        out.append(f"- {ICON[v]} **{v}**: {MEANING[v]}.")
-    out.append("")
+    if allc:
+        out += [f"- {ICON[v]} **{v}**: {MEANING[v]}." for v in ICON] + [""]
+    if audits:
+        out += ([] if allc else [""]) + summary(recs)
     for r in recs:
         out.append(f"## {Path(r['file']).name}\n")
         for e in r["errors"]:
@@ -525,7 +609,10 @@ def main() -> None:
                     "judges a theorem's mutants in parallel)")
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per file")
     ap.add_argument("--audit", action="store_true",
-                    help="also run leanaudit's statement checks and report both together")
+                    help="also run leanaudit (kernel replay, source scan, statement checks) and report both "
+                         "together; a file outside the project's libraries gets its statement checks only")
+    ap.add_argument("--llm-cmd", help="with --audit: leanaudit's model reading (e.g. \"claude -p\"); "
+                    "this makes model calls")
     ap.add_argument("--statements", action="store_true",
                     help="for theorems with no proof (`sorry`): only look for counterexamples to the statements")
     ap.add_argument("--theorem-timeout", type=int, metavar="S",
@@ -536,6 +623,8 @@ def main() -> None:
     ap.add_argument("--no-random", action="store_true", help="skip random testing (Plausible)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
+    if a.llm_cmd and not a.audit:
+        ap.error("--llm-cmd needs --audit")
     if a.render:
         recs = json.loads(a.render.read_text(encoding="utf-8"))
         for r in recs:
@@ -553,20 +642,27 @@ def main() -> None:
     env = compile_cores(la, project, a.max_mutants, a.tactic_heartbeats)
     random = not a.no_random and has_plausible(project)
     wanted = set(a.theorems) if a.theorems else None
+    mods = {str(f): m for f in files if a.audit and (m := module_of(la, project, f))}
     with ThreadPoolExecutor(max(1, a.jobs)) as ex:
         recs = list(ex.map(lambda f: run_file(la, project, f, wanted, env, a.timeout, random, a.verbose,
-                                              a.theorem_timeout, a.statements, a.audit), files))
+                                              a.theorem_timeout, a.statements,
+                                              a.audit and str(f) not in mods), files))
+    if mods:
+        full_audit(la, project, recs, mods, a)
     a.out.write_text(render(recs), encoding="utf-8")
     if a.json:
         a.json.write_text(json.dumps(recs, ensure_ascii=False, indent=1), encoding="utf-8")
+    levels = [x["level"] for r in recs for x in r["audits"]]
+    # 2: something is wrong; 1: something to look at
+    audit_code = 2 if {"FAIL", "MISLEADING"} & set(levels) else 1 if "REVIEW" in levels else 0
     if a.statements:
         checks = [c for r in recs for c in r["checks"]]
         false = sum(bool(c.get("counterexample")) for c in checks)
         print(f"{len(checks)} statements: {false} false; report: {a.out}")
-        sys.exit(2 if false else 0)
+        sys.exit(max(2 if false else 0, audit_code))
     verdicts = [classify(t)["verdict"] for r in recs for t in r["theorems"]]
     print(f"{len(verdicts)} theorems: " + ", ".join(f"{v} {verdicts.count(v)}" for v in ICON) + f"; report: {a.out}")
-    sys.exit(2 if "FLAG" in verdicts else 1 if "REVIEW" in verdicts else 0)
+    sys.exit(max(2 if "FLAG" in verdicts else 1 if "REVIEW" in verdicts else 0, audit_code))
 
 
 if __name__ == "__main__":
