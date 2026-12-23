@@ -397,6 +397,29 @@ statements already known to be wrong, probably helped by training, so it can
 miss real defects. I also found no open issue about any of the 50 on
 PutnamBench's tracker.
 
+**On machine-written statements (2026-12-23): half were false.** 50 statements
+drawn at random from
+[Goedel-Pset-v1](https://huggingface.co/datasets/Goedel-LM/Goedel-Pset-v1), 1.7
+million statements that a model formalized and that were checked only by
+compiling them and by asking a second model (`disprove.py sample`; 5 drawn rows
+that didn't compile were skipped).
+
+- **The model disproved 25 of the 50**, each on the first try (50 calls, $0.60 at
+  list price). I read all 25, and each is a real mistake. With a sample this
+  size, the share in the whole set is roughly 37 to 63%.
+- **The mechanical checks alone found 21 of those 25** (a counterexample or
+  contradictory hypotheses from leanmutant or leanaudit, no model calls), and
+  reported neither for any of the other 25.
+- None of the other 25 is false as far as I can tell, but at least 5 don't say
+  what the problem asks. A dice probability became `(8 : ℚ) / 15 = 8 / 15`.
+- Typical mistakes: a condition dropped; a default value `(t : ℝ := 4)` where a
+  hypothesis was meant, so `t` can be anything; `ℕ` subtraction or `ℤ` division
+  giving another number; wrong arithmetic in the answer
+  (`9! / (2! * 3! * 4!) = 2520`, which is 1260).
+
+So on unreviewed AI-written statements the free checks already do most of the
+work, and the model adds a little.
+
 ### A real library: ℕ lemmas in Mathlib (2026-12-22)
 
 `bench/mathlib.sh` runs leanmutant on 892 theorems of Mathlib v4.34: binomials,

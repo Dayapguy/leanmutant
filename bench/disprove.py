@@ -8,6 +8,7 @@ theorem itself, so proving something else doesn't count.
 
     disprove.py select PAIRS.json RESULTS.jsonl OUT.json [--n 20 --seed N --skip-commit HASH]
     disprove.py current REPO PAIRS.json OUT.json --ssh USER@HOST [--n 50 --seed N]
+    disprove.py sample ROWS.json OUT.json --ssh USER@HOST [--n 50]
     disprove.py run OUT.json --ssh USER@HOST --out DIR [--jobs 3 --attempts 4 --model sonnet]
     disprove.py report DIR
 
@@ -158,24 +159,65 @@ def current(a) -> None:
         header = filled if filled is not None else header
         if re.search(r"_solution\b[^\n]*:=\s*sorry", header):
             return "answer not filled"
-        v = {"header": header, "decl": decls[f.stem]}
-        out = lean(a.ssh, statement_file(v))
+        return {"id": f"current:{f.stem}", "kind": "current", "name": f.stem, "subject": f"lean4/src/{f.name}",
+                "cur": {"header": header, "decl": decls[f.stem]}}
+
+    draw(a, files, load)
+    print(f"seed {a.seed}: {a.out}")
+
+
+def draw(a, items: list, load) -> None:
+    """Writes the first `--n` of `items` that `load` accepts and Lean compiles without error."""
+    def check(item) -> dict | str:
+        r = load(item)
+        if isinstance(r, str):
+            return r
+        out = lean(a.ssh, statement_file(r["cur"]))
         if re.search(r"^d/\S+?\.lean:\d+:\d+: error", out, re.M) or not out.rstrip().endswith("EXIT 0"):
             return "does not compile"
-        return {"id": f"current:{f.stem}", "name": f.stem, "subject": f"lean4/src/{f.name}", "cur": v}
+        return r
 
     picked, skipped = [], {}
     with ThreadPoolExecutor(a.jobs) as ex:
-        while files and len(picked) < a.n:
-            batch, files = files[:a.n - len(picked)], files[a.n - len(picked):]
-            for r in ex.map(load, batch):
+        while items and len(picked) < a.n:
+            batch, items = items[:a.n - len(picked)], items[a.n - len(picked):]
+            for r in ex.map(check, batch):
                 if isinstance(r, str):
                     skipped[r] = skipped.get(r, 0) + 1
                 else:
                     picked.append(r)
             print(f"{len(picked)} drawn, skipped {skipped}", flush=True)
     a.out.write_text(json.dumps(picked, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"seed {a.seed}: {a.out}")
+
+
+def cut_proof(text: str) -> tuple[str, str] | None:
+    """(header, theorem with `sorry` for its proof) from a whole file holding one theorem. The
+    proof starts at the first `:= by` or `:= sorry` outside brackets and comments."""
+    code = re.sub(r"/-.*?-/|--[^\n]*", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
+    starts = list(fixes.DECL_START.finditer(code))
+    if len(starts) != 1:
+        return None
+    for m in re.finditer(r":=\s*(?:by\b|sorry\b)", code):
+        if m.start() < starts[0].end():
+            continue
+        head = code[starts[0].start():m.start()]
+        if sum(map(head.count, "([{⟨")) == sum(map(head.count, ")]}⟩")):
+            at = starts[0].start()
+            return text[:at], text[at:m.start()].rstrip() + " := by sorry"
+    return None
+
+
+def sample(a) -> None:
+    """Machine-formalized statements (`problem_id`, `formal_statement`), already in random order."""
+    def load(row: dict) -> dict | str:
+        cut = cut_proof(row["formal_statement"].replace("\r", ""))
+        if cut is None:
+            return "not one theorem with a proof slot"
+        name = fixes.DECL_START.search(cut[1]).group(1)
+        return {"id": f"pset:{row['problem_id']}", "kind": "pset", "name": name, "subject": row["problem_id"],
+                "cur": {"header": cut[0], "decl": cut[1]}}
+
+    draw(a, json.loads(a.rows.read_text(encoding="utf-8")), load)
 
 
 def compile_disproof(ssh: str, name: str, v: dict, code: str) -> tuple[str | None, str]:
@@ -314,6 +356,12 @@ def main() -> None:
     c.add_argument("--n", type=int, default=50)
     c.add_argument("--seed", type=int, default=20261223)
     c.add_argument("--jobs", type=int, default=3)
+    m = sub.add_parser("sample")
+    m.add_argument("rows", type=Path)
+    m.add_argument("out", type=Path)
+    m.add_argument("--ssh", required=True)
+    m.add_argument("--n", type=int, default=50)
+    m.add_argument("--jobs", type=int, default=3)
     r = sub.add_parser("run")
     r.add_argument("selection", type=Path)
     r.add_argument("--ssh", required=True)
@@ -326,7 +374,7 @@ def main() -> None:
     a = ap.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    {"select": select, "current": current, "run": run, "report": report}[a.cmd](a)
+    {"select": select, "current": current, "sample": sample, "run": run, "report": report}[a.cmd](a)
 
 
 if __name__ == "__main__":
