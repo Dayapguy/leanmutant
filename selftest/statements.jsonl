@@ -1,0 +1,6 @@
+{"id": "truncated_sub", "formal_statement": "theorem truncated_sub (n : Nat) : n - 1 + 1 = n := by sorry"}
+{"id": "contradiction", "formal_statement": "theorem contradiction (n : Nat) (h1 : n < 2) (h2 : n > 3) : n = 7 := by sorry"}
+{"id": "wrong_sum", "formal_statement": "theorem wrong_sum : 4325 - 2377 - 122 = 1714 := by sorry"}
+{"id": "true_one", "formal_statement": "theorem true_one (n : Nat) : n < n + 1 := by omega"}
+{"id": "no_such_name", "formal_statement": "theorem no_such_name (n : Nat) : Foo n := by sorry"}
+{"id": "no_theorem", "formal_statement": "def x := 1"}

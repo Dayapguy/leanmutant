@@ -139,33 +139,35 @@ def scan(repo: str, out: Path) -> None:
     print(f"{len(found)} statements: {out}")
 
 
-def compiled_text(header: str, decl: str) -> str:
-    """The file both checks are run on."""
+def compiled_text(header: str, decl: str, as_is: bool = False) -> str:
+    """The file both checks are run on. `as_is`: keep the header's own imports."""
     name = DECL_START.search(decl).group(1)
-    # an old version may import a module path that no longer exists: all of Mathlib covers it
-    header = re.sub(r"^import\s+\S+[ \t]*$\n?", "", header, flags=re.M)
-    return lm.with_header(f"import Mathlib\nimport Aesop\n{header}\n\n{decl}\n\n"
-                          f"#leanmut_check {name}\n\n#leanaudit {name}\n")
+    if not as_is:
+        # an old version may import a module path that no longer exists: all of Mathlib covers it
+        header = re.sub(r"^import\s+\S+[ \t]*$\n?", "", header, flags=re.M)
+        header = f"import Mathlib\nimport Aesop\n{header}"
+    return lm.with_header(f"{header}\n\n{decl}\n\n#leanmut_check {name}\n\n#leanaudit {name}\n")
 
 
-def statement_broken(header: str, decl: str, errors: list[str]) -> bool:
+def statement_broken(header: str, decl: str, errors: list[str], as_is: bool = False) -> bool:
     """Did Lean reject part of the statement? It is still added, with placeholders, so it can be
     checked, but what gets checked is not what was written. Errors above the theorem are header
     noise (an old `open`, a removed option) unless they leave a placeholder behind."""
-    text = compiled_text(header, decl)
+    text = compiled_text(header, decl, as_is)
     start = text[:text.index(decl)].count("\n") + 1
     at = (re.match(r"(\d+):\d+: error", e) for e in errors)
     return any(m and int(m.group(1)) >= start for m in at)
 
 
-def compile_one(la, project: Path, env: dict, key: str, header: str, decl: str, timeout: int) -> dict:
+def compile_one(la, project: Path, env: dict, key: str, header: str, decl: str, timeout: int,
+                as_is: bool = False) -> dict:
     """Both checks on one version of one statement."""
     name = DECL_START.search(decl).group(1)
     tag = re.sub(r"\W", "_", key)
     work = project / ".leanmutant"
     work.mkdir(exist_ok=True)
     f = work / f"{tag}.lean"
-    f.write_text(compiled_text(header, decl), encoding="utf-8")
+    f.write_text(compiled_text(header, decl, as_is), encoding="utf-8")
     t0 = time.monotonic()
     rec: dict = {"errors": []}
     try:
@@ -182,19 +184,19 @@ def compile_one(la, project: Path, env: dict, key: str, header: str, decl: str, 
         elif ": error" in line and len(rec["errors"]) < 5:
             rec["errors"].append(line.split(".lean:", 1)[-1][:300])
     rec["seconds"] = round(time.monotonic() - t0)
-    rec["broken"] = statement_broken(header, decl, rec["errors"])
+    rec["broken"] = statement_broken(header, decl, rec["errors"], as_is)
     f.unlink()
     return rec
 
 
-def run_version(la, project: Path, env: dict, key: str, v: dict, timeout: int) -> dict:
+def run_version(la, project: Path, env: dict, key: str, v: dict, timeout: int, as_is: bool = False) -> dict:
     """With the answers filled in where the file has them; as written if that doesn't compile."""
     filled = fill_solutions(v["header"])
     if filled is not None:
-        rec = compile_one(la, project, env, key + "_filled", filled, v["decl"], timeout)
+        rec = compile_one(la, project, env, key + "_filled", filled, v["decl"], timeout, as_is)
         if not rec["errors"]:
             return {**rec, "filled": True}
-    return compile_one(la, project, env, key, v["header"], v["decl"], timeout)
+    return compile_one(la, project, env, key, v["header"], v["decl"], timeout, as_is)
 
 
 def run(a) -> None:

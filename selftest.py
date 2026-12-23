@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Self-test: run leanmutant on selftest/Toy.lean (core Lean only) and check every
-theorem's verdict and the needed/not-needed reading of its hypotheses."""
+theorem's verdict and the needed/not-needed reading of its hypotheses; then run check.py on
+selftest/statements.jsonl and check every statement's verdict."""
 import json
 import os
 import subprocess
@@ -56,6 +57,32 @@ EXPECTED = {
 }
 
 
+STATEMENTS = {"truncated_sub": "broken", "contradiction": "broken", "wrong_sum": "broken",
+              "true_one": "nothing found", "no_such_name": "not checked", "no_theorem": "not checked"}
+
+
+def check_statements() -> int:
+    """Failures of check.py on the core-Lean statements."""
+    with tempfile.TemporaryDirectory() as d:
+        results = Path(d) / "r.jsonl"
+        p = subprocess.run([sys.executable, str(HERE / "check.py"), str(HERE / "selftest" / "statements.jsonl"),
+                            "--project", str(HERE / "selftest"), "--out", str(Path(d) / "report.md"),
+                            "--results", str(results)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        if not results.exists():
+            print(p.stdout, p.stderr)
+            return len(STATEMENTS)
+        got = {r["id"]: r for r in map(json.loads, results.read_text(encoding="utf-8").splitlines())}
+    bad = 0
+    for name, want in STATEMENTS.items():
+        r = got.get(name, {"verdict": "missing", "reasons": []})
+        ok = r["verdict"] == want
+        print(("ok   " if ok else "FAIL ") + f"check.py {name}" + ("" if ok else f": {r['verdict']}, {r['reasons']}"))
+        bad += not ok
+    return bad
+
+
 def reading(drop: dict | None) -> str:
     if drop is None:
         return "not tested"
@@ -109,7 +136,9 @@ def main() -> int:
                 problems.append(f"`{op}`: {sorted(got_kinds)}, expected {kind}")
         print(("FAIL " if problems else "ok   ") + name + (": " + "; ".join(problems) if problems else ""))
         bad += bool(problems)
-    print(f"{len(EXPECTED) - bad}/{len(EXPECTED)} passed")
+    bad += check_statements()
+    total = len(EXPECTED) + len(STATEMENTS)
+    print(f"{total - bad}/{total} passed")
     return 1 if bad else 0
 
 

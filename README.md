@@ -7,6 +7,9 @@
 > be wrong in both directions. Do not rely on it for anything that matters
 > yet. Expect breaking changes. Issues and expert review are welcome.
 
+**Have a file of statements with no proofs, and want the broken ones?** See
+[Check a file of statements](#check-a-file-of-statements).
+
 **Mutation testing for the statements of proved Lean 4 theorems.** leanmutant
 makes small changes to a theorem's *statement* (drop a hypothesis, `≤` → `<`,
 change a number, `∃` → `∀`, replace the conclusion by `False`, …) and asks Lean
@@ -62,6 +65,48 @@ writes a Markdown report (`--out`, default `leanmutant-report.md`) and, with
 `--json`, every mutant's result. Exit code: 2 if some theorem is FLAG, 1 if
 some is REVIEW, else 0. With `--audit`, leanaudit's FAIL or MISLEADING also
 gives 2, and its REVIEW 1.
+
+## Check a file of statements
+
+`check.py` reads Lean 4 statements with no proofs, for example ones a model
+just wrote, and lists the broken ones with the reason. No LLM calls. On 1,000
+machine-written statements of Goedel-Pset-v1 it found 219 broken
+([details](#can-a-model-catch-what-the-checks-miss-2026-12-22)).
+
+```sh
+git clone https://github.com/Dayapguy/leanmutant
+git clone https://github.com/Dayapguy/leanaudit
+
+# once: a Lean project with Mathlib (needs elan; about 8 GB of disk)
+lake +leanprover/lean4:v4.34.0 new statements math
+(cd statements && lake exe cache get)
+
+python3 leanmutant/check.py mine.jsonl --project statements
+```
+
+The input can be `.jsonl` or `.json` records with the Lean text in
+`formal_statement` or `statement` (`--field` for another name), `.lean` files,
+or directories of them. Each record looks like this:
+
+```json
+{"id": "p1", "formal_statement": "import Mathlib\n\ntheorem p1 (n : ℕ) : n - 1 + 1 = n := by sorry"}
+```
+
+| verdict | meaning |
+|---|---|
+| broken | Lean proves it false, or its hypotheses contradictory |
+| suspect | false by numerical evaluation only, which is not a proof |
+| nothing found | **not** a sign that it is right: the checks miss many mistakes |
+| not checked | it doesn't compile, or ran out of time |
+
+It writes `check-report.md` (`--out`) with each broken statement and why, and
+one JSON line per statement next to it; a rerun skips what is already there, so
+delete that file after updating the tool. It exits with 1 if something is
+broken, 2 if nothing could be checked. 55 statements took 5 minutes on 4 cores
+with the default `--jobs 2`; each job needs a few GB of memory.
+
+Lean runs code while it reads a file, so only check files you would be willing
+to run, or use a throwaway machine.
 
 ## Verdicts
 
@@ -268,7 +313,8 @@ original conclusion, a structure with a proof field, a value whose proof fails
 and must be dropped), and
 checks each verdict, hypothesis reading and, for some, which changes must be
 refuted and how undecided ones are sorted. Core Lean only: it runs on a small
-machine. Currently 28/28.
+machine. Then runs `check.py` on the 6 statements in
+`selftest/statements.jsonl`. Currently 34/34.
 
 `bench/MathlibToy.lean` holds 18 toy theorems that need Mathlib (reals, ℕ
 with real casts, permutations, finite sets, a sum over `Finset.range`, a

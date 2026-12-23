@@ -33,8 +33,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import fixes  # noqa: E402
-
-HARD = {"false (leanmutant)", "false (leanaudit)", "contradictory hypotheses"}
+from check import HARD, cut_proof, numerical_only  # noqa: E402
 
 HARNESS = r"""section
 open Lean Meta Elab Term Command
@@ -191,23 +190,6 @@ def draw(a, items: list, load) -> None:
     a.out.write_text(json.dumps(picked, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def cut_proof(text: str) -> tuple[str, str] | None:
-    """(header, theorem with `sorry` for its proof) from a whole file holding one theorem. The
-    proof starts at the first `:= by` or `:= sorry` outside brackets and comments."""
-    code = re.sub(r"/-.*?-/|--[^\n]*", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
-    starts = list(fixes.DECL_START.finditer(code))
-    if len(starts) != 1:
-        return None
-    for m in re.finditer(r":=\s*(?:by\b|sorry\b)", code):
-        if m.start() < starts[0].end():
-            continue
-        head = code[starts[0].start():m.start()]
-        if sum(map(head.count, "([{⟨")) == sum(map(head.count, ")]}⟩")):
-            at = starts[0].start()
-            return text[:at], text[at:m.start()].rstrip() + " := by sorry"
-    return None
-
-
 def sample(a) -> None:
     """Machine-formalized statements (`problem_id`, `formal_statement`), already in random order."""
     def load(row: dict) -> dict | str:
@@ -234,11 +216,6 @@ def wilson(k: int, n: int) -> tuple[float, float]:
     z, p = 1.96, k / n
     mid, half = p + z * z / (2 * n), z * (p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5
     return (mid - half) / (1 + z * z / n), (mid + half) / (1 + z * z / n)
-
-
-def numerical_only(r: dict, flags: list[str]) -> bool:
-    """Is the only evidence against it interval arithmetic, which the kernel does not check?"""
-    return HARD & set(flags) == {"false (leanmutant)"} and "not a kernel proof" in r["check"].get("method", "")
 
 
 def tally(a) -> None:
