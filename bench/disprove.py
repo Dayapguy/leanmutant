@@ -8,7 +8,8 @@ theorem itself, so proving something else doesn't count.
 
     disprove.py select PAIRS.json RESULTS.jsonl OUT.json [--n 20 --seed N --skip-commit HASH]
     disprove.py current REPO PAIRS.json OUT.json --ssh USER@HOST [--n 50 --seed N]
-    disprove.py sample ROWS.json OUT.json --ssh USER@HOST [--n 50]
+    disprove.py sample ROWS.json OUT.json (--ssh USER@HOST [--n 50] | --no-compile)
+    disprove.py tally OUT.json MECH.jsonl [--n 1000]
     disprove.py run OUT.json --ssh USER@HOST --out DIR [--jobs 3 --attempts 4 --model sonnet]
     disprove.py report DIR
 
@@ -217,7 +218,55 @@ def sample(a) -> None:
         return {"id": f"pset:{row['problem_id']}", "kind": "pset", "name": name, "subject": row["problem_id"],
                 "cur": {"header": cut[0], "decl": cut[1]}}
 
-    draw(a, json.loads(a.rows.read_text(encoding="utf-8")), load)
+    rows = json.loads(a.rows.read_text(encoding="utf-8"))
+    if not a.no_compile:
+        if not a.ssh:
+            sys.exit("sample needs --ssh or --no-compile")
+        return draw(a, rows, load)
+    # everything with a proof slot, for `fixes.py run` to compile and check; `tally` draws from it
+    got = [r for r in map(load, rows) if not isinstance(r, str)]
+    a.out.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{len(rows)} rows, {len(got)} statements: {a.out}")
+
+
+def wilson(k: int, n: int) -> tuple[float, float]:
+    """95% interval for a share of k in n."""
+    z, p = 1.96, k / n
+    mid, half = p + z * z / (2 * n), z * (p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5
+    return (mid - half) / (1 + z * z / n), (mid + half) / (1 + z * z / n)
+
+
+def numerical_only(r: dict, flags: list[str]) -> bool:
+    """Is the only evidence against it interval arithmetic, which the kernel does not check?"""
+    return HARD & set(flags) == {"false (leanmutant)"} and "not a kernel proof" in r["check"].get("method", "")
+
+
+def tally(a) -> None:
+    """The mechanical checks alone, on the first `--n` statements of the selection that compile."""
+    mech = {r["id"]: r for r in map(json.loads, a.mech.read_text(encoding="utf-8").splitlines())}
+    ids = [p["id"] for p in json.loads(a.selection.read_text(encoding="utf-8"))]
+    judged, skipped = [], 0
+    for i in ids:
+        if len(judged) == a.n:
+            break
+        if i not in mech:
+            sys.exit(f"{i} has not been checked yet")
+        f = fixes.flags(mech[i])
+        if f is None:
+            skipped += 1
+        else:
+            judged.append((mech[i], f))
+    n = len(judged)
+    print(f"{n} statements that compile ({skipped} that don't were skipped)")
+    bad = [(r, f) for r, f in judged if HARD & set(f)]
+    kernel = [(r, f) for r, f in bad if not numerical_only(r, f)]
+    false = [(r, f) for r, f in kernel if any(x.startswith("false") for x in f)]
+    for label, got in (("false or contradictory hypotheses", bad), ("  of which checked by Lean", kernel),
+                       ("    a counterexample", false), ("    contradictory hypotheses only", kernel and
+                       [x for x in kernel if x not in false]), ("  interval arithmetic only",
+                       [x for x in bad if numerical_only(*x)])):
+        lo, hi = wilson(len(got), n)
+        print(f"{label}: {len(got)} ({100 * len(got) / n:.1f}%, 95% interval {100 * lo:.1f} to {100 * hi:.1f})")
 
 
 def compile_disproof(ssh: str, name: str, v: dict, code: str) -> tuple[str | None, str]:
@@ -359,7 +408,8 @@ def main() -> None:
     m = sub.add_parser("sample")
     m.add_argument("rows", type=Path)
     m.add_argument("out", type=Path)
-    m.add_argument("--ssh", required=True)
+    m.add_argument("--ssh")
+    m.add_argument("--no-compile", action="store_true")
     m.add_argument("--n", type=int, default=50)
     m.add_argument("--jobs", type=int, default=3)
     r = sub.add_parser("run")
@@ -371,10 +421,14 @@ def main() -> None:
     r.add_argument("--model", default="sonnet")
     q = sub.add_parser("report")
     q.add_argument("out", type=Path)
+    t = sub.add_parser("tally")
+    t.add_argument("selection", type=Path)
+    t.add_argument("mech", type=Path)
+    t.add_argument("--n", type=int, default=1000)
     a = ap.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    {"select": select, "current": current, "sample": sample, "run": run, "report": report}[a.cmd](a)
+    {"select": select, "current": current, "sample": sample, "run": run, "report": report, "tally": tally}[a.cmd](a)
 
 
 if __name__ == "__main__":
