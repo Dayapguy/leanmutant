@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Experiment: a model suspects what is wrong with a statement, and only Lean's word counts.
 
-For statements from `fixes.py` that the mechanical checks missed, a model sees the old
-statement (never the fixed one) and may write a Lean proof that it is false, or that its
+A model sees a statement (for one from a fix commit, the old version, never the fixed one)
+and may write a Lean proof that it is false, or that its
 hypotheses are contradictory. The harness compiles it against a target built from the
 theorem itself, so proving something else doesn't count.
 
     disprove.py select PAIRS.json RESULTS.jsonl OUT.json [--n 20 --seed N --skip-commit HASH]
+    disprove.py current REPO PAIRS.json OUT.json --ssh USER@HOST [--n 50 --seed N]
     disprove.py run OUT.json --ssh USER@HOST --out DIR [--jobs 3 --attempts 4 --model sonnet]
     disprove.py report DIR
 
@@ -123,11 +124,8 @@ def select(a) -> None:
     print(f"{why}; {len(pool)} in the pool, {len(ids)} drawn with seed {a.seed}: {a.out}")
 
 
-def compile_disproof(ssh: str, name: str, v: dict, code: str) -> tuple[str | None, str]:
-    """(kind of verified disproof or None, Lean's errors, with lines counted in `code`)."""
-    nonce = secrets.token_hex(8)
-    before = f"import Mathlib\nimport Aesop\n\n{HARNESS}\n{bare_header(v['header'])}\n\n{v['decl']}\n\n"
-    text = f"{before}{code}\n\n#check_disproof {name} \"{nonce}\"\n"
+def lean(ssh: str, text: str) -> str:
+    """Lean's output, ending in `EXIT code`, for a file compiled in ~/gp on `ssh`."""
     remote = ('source ~/.elan/env; cd ~/gp && mkdir -p d && f=$(mktemp -p d --suffix=.lean) && cat > "$f" '
               '&& { timeout 900 lake env lean "$f"; echo "EXIT $?"; rm -f "$f"; }')
     p = subprocess.run(["ssh", "-o", "ServerAliveInterval=30", ssh, remote], input=text.encode("utf-8"),
@@ -135,6 +133,56 @@ def compile_disproof(ssh: str, name: str, v: dict, code: str) -> tuple[str | Non
     out = p.stdout.decode("utf-8", "replace")
     if "EXIT " not in out:
         raise RuntimeError("Lean did not run: " + p.stderr.decode("utf-8", "replace")[-500:])
+    return out
+
+
+def statement_file(v: dict) -> str:
+    return f"import Mathlib\nimport Aesop\n\n{HARNESS}\n{bare_header(v['header'])}\n\n{v['decl']}\n\n"
+
+
+def current(a) -> None:
+    """Statements as they are now in a PutnamBench clone, among those no fix commit has touched,
+    in random order until `--n` of them compile. A disproof here is a bug nobody has fixed."""
+    fixed = {p["name"] for p in json.loads(a.pairs.read_text(encoding="utf-8"))}
+    files = sorted((a.repo / "lean4" / "src").glob("*.lean"))
+    total = len(files)
+    files = [f for f in files if f.stem not in fixed]
+    print(f"{total} statements, {total - len(files)} with a fix commit left out")
+    random.Random(a.seed).shuffle(files)
+
+    def load(f: Path) -> dict | str:
+        header, decls = fixes.split_file(f.read_text(encoding="utf-8"))
+        if f.stem not in decls:
+            return "no theorem of that name"
+        filled = fixes.fill_solutions(header)
+        header = filled if filled is not None else header
+        if re.search(r"_solution\b[^\n]*:=\s*sorry", header):
+            return "answer not filled"
+        v = {"header": header, "decl": decls[f.stem]}
+        out = lean(a.ssh, statement_file(v))
+        if re.search(r"^d/\S+?\.lean:\d+:\d+: error", out, re.M) or not out.rstrip().endswith("EXIT 0"):
+            return "does not compile"
+        return {"id": f"current:{f.stem}", "name": f.stem, "subject": f"lean4/src/{f.name}", "cur": v}
+
+    picked, skipped = [], {}
+    with ThreadPoolExecutor(a.jobs) as ex:
+        while files and len(picked) < a.n:
+            batch, files = files[:a.n - len(picked)], files[a.n - len(picked):]
+            for r in ex.map(load, batch):
+                if isinstance(r, str):
+                    skipped[r] = skipped.get(r, 0) + 1
+                else:
+                    picked.append(r)
+            print(f"{len(picked)} drawn, skipped {skipped}", flush=True)
+    a.out.write_text(json.dumps(picked, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"seed {a.seed}: {a.out}")
+
+
+def compile_disproof(ssh: str, name: str, v: dict, code: str) -> tuple[str | None, str]:
+    """(kind of verified disproof or None, Lean's errors, with lines counted in `code`)."""
+    nonce = secrets.token_hex(8)
+    before = statement_file(v)
+    out = lean(ssh, f"{before}{code}\n\n#check_disproof {name} \"{nonce}\"\n")
     offset = before.count("\n")
     lines = code.split("\n")
     errors = []
@@ -196,6 +244,11 @@ def one(a, p: dict, cwd: str) -> None:
     f = a.out / (re.sub(r"\W", "_", p["id"]) + ".json")
     if f.exists():
         return
+    if "cur" in p:
+        rec = {"id": p["id"], "subject": p["subject"], "cur": attempt(a, p["name"], p["cur"], cwd)}
+        f.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"{p['id']}: {rec['cur']['kind'] or 'not disproved'} in {len(rec['cur']['turns'])} call(s)", flush=True)
+        return
     rec = {"id": p["id"], "subject": p["subject"], "old": attempt(a, p["name"], p["old"], cwd)}
     if rec["old"]["kind"]:
         code = rec["old"]["turns"][-1]["code"]
@@ -226,14 +279,21 @@ def run(a) -> None:
 
 def report(a) -> None:
     rs = [json.loads(f.read_text(encoding="utf-8")) for f in sorted(a.out.glob("*.json"))]
-    turns = [t for r in rs for v in ("old", "new") if v in r for t in r[v]["turns"]]
-    hit = [r for r in rs if r["old"]["kind"]]
+    turns = [t for r in rs for v in ("old", "new", "cur") if v in r for t in r[v]["turns"]]
+    pairs, cur = [r for r in rs if "old" in r], [r for r in rs if "cur" in r]
+    hit = [r for r in pairs if r["old"]["kind"]]
     only = [r for r in hit if not r["new"]["kind"]]
-    print(f"{len(rs)} statements: {len(hit)} old versions disproved, {len(only)} of them not on the fixed version. "
-          f"{len(turns)} model calls, {sum(t['in'] for t in turns)} tokens in, {sum(t['out'] for t in turns)} out "
+    if pairs:
+        print(f"{len(pairs)} statements: {len(hit)} old versions disproved, {len(only)} of them not on the fixed version.")
+    if cur:
+        print(f"{len(cur)} current statements: {sum(bool(r['cur']['kind']) for r in cur)} disproved.")
+    print(f"{len(turns)} model calls, {sum(t['in'] for t in turns)} tokens in, {sum(t['out'] for t in turns)} out "
           f"(${sum(t['cost'] for t in turns):.2f} at list price).")
     for r in hit:
         print(f"- {r['id']}: {r['old']['kind']}; fixed version: {r['new']['kind'] or 'not disproved'}")
+    for r in cur:
+        if r["cur"]["kind"]:
+            print(f"- {r['id']}: {r['cur']['kind']}")
 
 
 def main() -> None:
@@ -246,6 +306,14 @@ def main() -> None:
     s.add_argument("--n", type=int, default=20)
     s.add_argument("--seed", type=int, default=20261222)
     s.add_argument("--skip-commit")
+    c = sub.add_parser("current")
+    c.add_argument("repo", type=Path)
+    c.add_argument("pairs", type=Path)
+    c.add_argument("out", type=Path)
+    c.add_argument("--ssh", required=True)
+    c.add_argument("--n", type=int, default=50)
+    c.add_argument("--seed", type=int, default=20261223)
+    c.add_argument("--jobs", type=int, default=3)
     r = sub.add_parser("run")
     r.add_argument("selection", type=Path)
     r.add_argument("--ssh", required=True)
@@ -258,7 +326,7 @@ def main() -> None:
     a = ap.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    {"select": select, "run": run, "report": report}[a.cmd](a)
+    {"select": select, "current": current, "run": run, "report": report}[a.cmd](a)
 
 
 if __name__ == "__main__":

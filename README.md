@@ -388,6 +388,15 @@ have seen them in training, and this probably overstates what it would do on
 statements nobody has fixed. It is one run of one model on 18 statements. A
 statement that is true but says less than the English can't be caught this way.
 
+**On current statements (2026-12-23): nothing found.** The same setup on 50
+PutnamBench statements drawn at random from those no fix commit has touched
+(536 of 672; `disprove.py current`): none was disproved. The model answered
+that there is no bug on the first call every time, for 50 calls in all ($0.62
+at list price). This doesn't show that the 50 are right. It disproved 11 of 18
+statements already known to be wrong, probably helped by training, so it can
+miss real defects. I also found no open issue about any of the 50 on
+PutnamBench's tracker.
+
 ### A real library: ℕ lemmas in Mathlib (2026-12-22)
 
 `bench/mathlib.sh` runs leanmutant on 892 theorems of Mathlib v4.34: binomials,
