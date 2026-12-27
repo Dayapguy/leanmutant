@@ -24,7 +24,7 @@ import hashlib
 import json
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -106,17 +106,17 @@ def judge(rec: dict) -> tuple[str, list[str]]:
 
 def records(path: Path, field: str | None):
     """(id, Lean text) for every record of an input file."""
-    text = path.read_text(encoding="utf-8-sig")
     if path.suffix == ".lean":
-        yield path.stem, text
+        yield path.stem, path.read_text(encoding="utf-8-sig")
         return
-    rows = json.loads(text) if path.suffix == ".json" else [json.loads(x) for x in text.split("\n") if x.strip()]
-    for n, row in enumerate(rows, 1):
-        keys = [field] if field else ["formal_statement", "statement"]
-        lean = next((row[k] for k in keys if isinstance(row.get(k), str)), None)
-        if lean is None:
-            sys.exit(f"error: {path}: record {n} has no field {' or '.join(keys)} (use --field)")
-        yield str(next((row[k] for k in ("problem_id", "id", "name") if row.get(k)), f"{path.stem}:{n}")), lean
+    with path.open(encoding="utf-8-sig") as src:
+        rows = json.load(src) if path.suffix == ".json" else (json.loads(x) for x in src if x.strip())
+        for n, row in enumerate(rows, 1):
+            keys = [field] if field else ["formal_statement", "statement"]
+            lean = next((row[k] for k in keys if isinstance(row.get(k), str)), None)
+            if lean is None:
+                sys.exit(f"error: {path}: record {n} has no field {' or '.join(keys)} (use --field)")
+            yield str(next((row[k] for k in ("problem_id", "id", "name") if row.get(k)), f"{path.stem}:{n}")), lean
 
 
 def load(paths: list[Path], field: str | None) -> list[dict]:
@@ -162,6 +162,23 @@ def render(results: list[dict]) -> str:
     return "\n".join(out) + "\n"
 
 
+def completed_checks(ex, one, todo, jobs):
+    """Bound queued work and release raw Lean reports as verdicts are written."""
+    items = iter(todo)
+    pending = {}
+    while True:
+        while len(pending) < 2 * jobs:
+            item = next(items, None)
+            if item is None:
+                break
+            pending[ex.submit(one, item)] = item
+        if not pending:
+            return
+        ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in ready:
+            yield pending.pop(future), future
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("statements", nargs="+", type=Path)
@@ -184,10 +201,11 @@ def main() -> int:
     items = load(a.statements, a.field)
     done = {}
     if results_file.exists():
-        for line in results_file.read_text(encoding="utf-8").splitlines():
-            r = json.loads(line)
-            if r["verdict"] != "not checked":
-                done[r["id"], r["hash"]] = r
+        with results_file.open(encoding="utf-8") as src:
+            for line in src:
+                r = json.loads(line)
+                if r["verdict"] != "not checked":
+                    done[r["id"], r["hash"]] = r
     results = {i["id"]: done[i["id"], i["hash"]] for i in items if (i["id"], i["hash"]) in done}
     todo = [i for i in items if i["id"] not in results]
     print(f"{len(items)} statements, {len(results)} already in {results_file}", file=sys.stderr)
@@ -210,9 +228,7 @@ def main() -> int:
 
         results_file.parent.mkdir(parents=True, exist_ok=True)
         with results_file.open("a", encoding="utf-8") as out, ThreadPoolExecutor(a.jobs) as ex:
-            futures = {ex.submit(one, i): i for i in todo}
-            for k, fut in enumerate(as_completed(futures), 1):
-                i = futures[fut]
+            for k, (i, fut) in enumerate(completed_checks(ex, one, todo, a.jobs), 1):
                 try:
                     verdict, why = judge(fut.result())
                 except Exception as e:  # one bad statement must not end the run
