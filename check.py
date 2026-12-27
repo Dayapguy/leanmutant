@@ -24,7 +24,8 @@ import hashlib
 import json
 import re
 import sys
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
+from queue import SimpleQueue
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -164,19 +165,28 @@ def render(results: list[dict]) -> str:
 
 def completed_checks(ex, one, todo, jobs):
     """Bound queued work and release raw Lean reports as verdicts are written."""
+    if jobs < 1:
+        raise ValueError("jobs must be positive")
     items = iter(todo)
     pending = {}
-    while True:
-        while len(pending) < 2 * jobs:
-            item = next(items, None)
-            if item is None:
-                break
-            pending[ex.submit(one, item)] = item
-        if not pending:
-            return
-        ready, _ = wait(pending, return_when=FIRST_COMPLETED)
-        for future in ready:
+    ready = SimpleQueue()
+    try:
+        while True:
+            while len(pending) < 2 * jobs:
+                item = next(items, None)
+                if item is None:
+                    break
+                future = ex.submit(one, item)
+                pending[future] = item
+                # Preserve completion notifications, including immediate failures.
+                future.add_done_callback(ready.put)
+            if not pending:
+                return
+            future = ready.get()
             yield pending.pop(future), future
+    finally:
+        for future in pending:
+            future.cancel()
 
 
 def main() -> int:
@@ -192,6 +202,8 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=2, help="statements at once (each needs a few GB with Mathlib)")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per statement")
     a = ap.parse_args()
+    if a.jobs < 1:
+        ap.error('--jobs must be positive')
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     results_file = a.results or a.out.with_suffix(".jsonl")
