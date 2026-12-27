@@ -189,6 +189,10 @@ def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, tim
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         rec["errors"].append(f"timed out after {timeout} s")
+    first_line = {}
+    for name, i, _ in thms:
+        first_line.setdefault(name, i + 1)
+    longest = max(map(len, first_line))
     for line in out.splitlines():
         if line.startswith("LEANAUDIT_JSON "):
             a = json.loads(line[len("LEANAUDIT_JSON "):])
@@ -207,9 +211,18 @@ def run_file(la, project: Path, f: Path, wanted: set[str] | None, env: dict, tim
             t = json.loads(line[len("LEANMUT_JSON "):])
             t["theorem"] = display_name(t["theorem"])
             # Lean reports lines of the copy; give the original file's line
-            orig = next((i for n, i, _ in thms if t["theorem"] == n or t["theorem"].endswith("." + n)), None)
+            # An earlier short name wins even over an exact match.
+            name = t["theorem"]
+            orig = first_line.get(name)
+            # Skip prefixes that would leave a suffix longer than any declaration.
+            start = max(0, len(name) - longest - 1)
+            while (dot := name.find(".", start)) != -1:
+                candidate = first_line.get(name[dot + 1:])
+                if candidate is not None and (orig is None or candidate < orig):
+                    orig = candidate
+                start = dot + 1
             if orig is not None:
-                t["line"] = orig + 1
+                t["line"] = orig
             rec["theorems"].append(t)
         elif ": error" in line and len(rec["errors"]) < 20:
             rec["errors"].append(line[:400])
